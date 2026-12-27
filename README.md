@@ -6,6 +6,21 @@
 
 Bu çalışma [sarss58'in derleme projesine](https://github.com/sarss58/vc220-g3u-v2-openwrt-acik-kaynak-derleme/tree/8f40639a4dbdd282c7eaa065118d4bbe4b98785a) dayanır. Fiber ve VDSL arasında geçiş yapmak için **çift VPE DSL** profilini seçin. `fiber` profili DSL sürücülerini içermez.
 
+## Hazır imaj seçimi
+
+[v0.1.0-rc.1 deneysel sürümünü indir](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/tag/v0.1.0-rc.1) · [SHA-256 değerleri](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/download/v0.1.0-rc.1/SHA256SUMS)
+
+| Kullanım | İmaj dosyasının sonu | Temiz kurulumdaki WAN |
+| --- | --- | --- |
+| Fiber ve VDSL arasında geçiş | `-dsl-sysupgrade.bin` | VDSL, PPPoE, VLAN 35 |
+| Yalnızca Ethernet WAN / ONT | `-fiber-sysupgrade.bin` | 4/WAN, etiketsiz DHCP |
+
+**Sadece uyumlu OpenWrt kurulu VC220-G3u v2 için.** [Ön kontrolleri](KONTROL.md) tamamlayın. İndirdiğiniz dosyayı `SHA256SUMS` ile karşılaştırın. İmaj kontrolünü zorla geçmeyin. Önceki ayarlar korunuyorsa tablodaki WAN varsayılanları uygulanmayabilir. Fiberde PPPoE veya VLAN gerekiyorsa [WAN seçimini](#wan-seçimi) sağlayıcınıza göre yapın. Temiz kurulumda yönetici parolasını belirleyin.
+
+Bu sürümün imajları derleme ve içerik testlerinden geçti. Önceki imajlarda cihaz testi yapıldı. Bu iki yeni dosya cihaza yüklenmedi.
+
+## Kaynaktan derleme
+
 | Amaç | Linux üzerinde proje kökünden çalıştırılacak komut |
 | --- | --- |
 | Çift VPE, Ethernet ve VDSL | `bash deneysel/dual-vpe/derle.sh dsl` |
@@ -19,7 +34,7 @@ Bu depo bir OpenWrt ağacına uygulanacak sürücüleri, yamaları ve derleme ay
 ## Fiber ve VDSL kullanımında son değişiklikler
 
 - **DSL destekli profil** artık DMT ve PTM sürücülerini yalnızca otomatik başlayan bir arayüz `eth1` veya bir `eth1` VLAN'ı kullanıyorsa yükler. Fiberde yeniden başlatma sonrası `dmt20` kesmesi kayboldu. Profil değiştirmeden [WAN seçimi](#wan-seçimi) ile VDSL'ye dönülebilir.
-- **Çift VPE** üzerinde OpenWrt'nin paket yönlendirme ayarıyla iki iş parçacığı da paket işledi. [RPS ayarı ve ölçümler](deneysel/dual-vpe/README.md#rps) isteğe bağlıdır. Derleme kullanıcının RPS ayarını değiştirmez.
+- **Çift VPE** üzerinde iki iş parçacığı da çevrimiçiyse ve kayıtlı bir tercih yoksa ilk açılışta `packet_steering=2` uygulanır. Açıkça kaydedilmiş değerler, kapalı ayarı dahil, korunur. [RPS ayarı ve ölçümler](deneysel/dual-vpe/README.md#rps)
 - **5 GHz Wi-Fi** üzerinden kısa testte medyan indirme 95,89 Mbps oldu. Bu sürümde Ethernet PPE hızlandırması var. MT7603E ve MT7663 için [Wi-Fi WED desteği](deneysel/dual-vpe/README.md#wi-fi-ve-donanım-hızlandırma) etkin değil.
 
 LAN1–3 en fazla 100 Mbps destekler. Tek gigabit port 4/WAN'dır. Fiberde ONT bu porta bağlandığında kablolu bir LAN istemcisinin hızı 100 Mbps ile sınırlı kalır. [Türk Telekom donanım özellikleri](https://www.turktelekom.com.tr/tt-destek/Documents/TP-Link_VC220-G3u_QSG_Web.pdf#page=9)

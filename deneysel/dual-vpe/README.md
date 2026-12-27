@@ -12,7 +12,9 @@ Fiziksel VDSL senkronu, VDSL üzerinden PPPoE, uzun süreli kararlılık ve tek 
 
 ## RPS
 
-RPS, gelen ağ akışlarının işlenmesini iki VPE'ye dağıtabilir. Önce `cat /sys/devices/system/cpu/online` ile `0-1` çıktısını doğrulayın. Aşağıdaki isteğe bağlı örnek modem SSH kabuğunda çalışır. Bekleyen ağ değişikliği varsa önce onu inceleyin. Önceki `packet_steering` değerini geri dönüş için kaydedin.
+RPS, gelen ağ akışlarının işlenmesini iki VPE'ye dağıtabilir. `v0.1.0-rc.1` sürümünden itibaren her iki profilde de ilk açılışta `99-vc220-defaults` mevcut bir tercih yoksa ve iki VPE çevrimiçiyse `packet_steering=2` ayarlar. Tek VPE'li imajda bu adım atlanır. Ayarlarını koruyan kullanıcıların açıkça kaydettiği 0, 1 veya 2 değeri korunur. Linux üzerinde `python3 -B tests/test_rps_defaults.py` ile bu koşulları sınayabilirsiniz.
+
+Aşağıdaki örnek eski sürümlerde elle etkinleştirmek içindir. Bekleyen ağ değişikliği varsa önce onu inceleyin. Önceki `packet_steering` değerini geri dönüş için kaydedin.
 
 ```sh
 uci -q get network.@globals[0].packet_steering || echo "tanımsız"
@@ -70,6 +72,15 @@ Sabit OpenWrt sürümü `ba9f212` 22 Temmuz 2026 tarihli. Bu tarih derleme makin
 - **fiber** DMT ve PTM modüllerini, DSL servisini ve DSL arayüzünü dışarıda bırakır. Temiz ayarlarda 4/WAN üzerinden etiketsiz DHCP kullanır. PPPoE ve VLAN desteği korunur. Operatörünüz bunları istiyorsa uygun değerleri girin. VDSL için bu profili seçmeyin. Korunan eski ayarlar WAN'ı artık bulunmayan `eth1.35` üzerinde bırakabilir.
 
 İki profil de LAN1–3'ü yerel ağa ayırır. Her iki profilde de önceki GCC 14.4.0 seçenekleri, Wi-Fi yamaları, PPE ve QDMA ayarları korunur. Profil değişikliği tek başına hız artışı kanıtı değildir.
+
+### v0.1.0-rc.1 imaj denetimi
+
+| Profil | Sysupgrade boyutu | Paket | UBI blokları (EOF hariç) | SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| dsl | 12.058.624 bayt | 180 | 54 | `4dfcf85cd0502ac7979d944540f2badc9417c4258ac612851604aa410867e96a` |
+| fiber | 11.141.120 bayt | 176 | 47 | `7303812b184d5eb2bee5cf64be4a062d078216a6b3088c748f8bc5c7c07bfa61` |
+
+WSL2'de mevcut araç zinciri ve derleme önbelleği kullanıldı. İki profilin kaynakları ayrı ayrı doğrulandı. Paketlenmiş çekirdekte çift VPE ile kesme eşlemesi, SquashFS ve initramfs içinde RPS başlangıç dosyası kontrol edildi. DSL imajında DMT ve PTM dosyaları, koşullu açılış servisi ve otomatik yükleme kayıtlarının yokluğu doğrulandı. Fiber imajında DSL sürücüleri bulunmuyor. İki yeni imaj da fiziksel cihaza yüklenmedi.
 
 ### Önceki imajların yerel dosya denetimi
 

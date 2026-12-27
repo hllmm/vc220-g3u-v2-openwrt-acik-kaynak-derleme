@@ -131,8 +131,10 @@ with tempfile.TemporaryDirectory() as temp:
     print('Required files',len(required),'missing',sorted(required-files))
     assert not required-files and b'F50L1G41A\0' in k and b'F50L1G41LB\0' in k
     assert b'unconfirmed VC220 c8:21 NAND ID' in k
-    for p in ('sbin/vc220-wan','lib/upgrade/platform.sh','etc/board.d/02_network'):
+    defaults = 'etc/uci-defaults/99-vc220-defaults'
+    for p in ('sbin/vc220-wan','lib/upgrade/platform.sh','etc/board.d/02_network',defaults):
         assert extract('-cat',p)==(ow/'target/linux/econet/base-files'/p).read_bytes(),p
+    assert b'network.@globals[0].packet_steering=2' in extract('-cat',defaults)
     for p in ['sbin/vc220-check']+['lib/modules/6.18.39/'+m+'.ko' for m in mods]:
         b=extract('-cat',p)
         assert b[:6]==b'\x7fELF\x01\x02' and b[18:20]==b'\x00\x08',p
@@ -145,7 +147,7 @@ with tempfile.TemporaryDirectory() as temp:
         assert b'en751221_init_secondary' in ram_kernel and b'econet_cpu_dispatch1' in ram_kernel
         ram = cpio_files(ram_kernel)
         assert 'init' in ram
-        for name in ('sbin/vc220-check','sbin/vc220-wan','etc/board.d/02_network'):
+        for name in ('sbin/vc220-check','sbin/vc220-wan','etc/board.d/02_network',defaults):
             assert ram[name] == extract('-cat',name), name
         for mod in ('econet-eth','mt7603e','mt7615e','ecnt_dmt_612','econet_ptm'):
             name = 'lib/modules/6.18.39/'+mod+'.ko'
