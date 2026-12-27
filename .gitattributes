@@ -2,6 +2,7 @@
 * text=auto
 
 *.sh text eol=lf
+*.py text eol=lf
 *.patch text eol=lf
 *.diff text eol=lf
 *.c text eol=lf

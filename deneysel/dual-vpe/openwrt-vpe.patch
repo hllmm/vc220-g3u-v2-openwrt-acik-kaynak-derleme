@@ -1,0 +1,47 @@
+EN751221: use dual-VPE topology and IPI mapping in the actual OpenWrt DTB.
+DTS changes from Linux 3b7711be0261, Caleb James DeLisle.
+
+--- a/target/linux/econet/dts/en751221.dtsi
++++ b/target/linux/econet/dts/en751221.dtsi
+@@ -24,6 +24,12 @@
+ 			device_type = "cpu";
+ 			compatible = "mips,mips34Kc";
+ 			reg = <0>;
++		};
++
++		cpu@1 {
++			device_type = "cpu";
++			compatible = "mips,mips34Kc";
++			reg = <1>;
+ 		};
+ 	};
+ 
+@@ -75,6 +81,7 @@
+ 		interrupt-controller;
+ 		#interrupt-cells = <1>;
+ 		econet,shadow-interrupts = <7 2>, <8 3>, <13 12>, <30 29>;
++		econet,cpu-interrupt-map = <7 0>, <8 1>;
+ 	};
+ 
+ 	scuclk: clock-controller@1fb00000 {
+--- a/target/linux/econet/en751221/config-6.18
++++ b/target/linux/econet/en751221/config-6.18
+@@ -110,6 +110,9 @@
+ CONFIG_MIPS_CMDLINE_FROM_DTB=y
+ CONFIG_MIPS_L1_CACHE_SHIFT=5
+ # CONFIG_MIPS_NO_APPENDED_DTB is not set
++CONFIG_MIPS_MT=y
++# CONFIG_MIPS_MT_FPAFF is not set
++CONFIG_MIPS_MT_SMP=y
+ CONFIG_MIPS_NR_CPU_NR_MAP=2
+ CONFIG_MIPS_RAW_APPENDED_DTB=y
+ CONFIG_MIPS_SPRAM=y
+@@ -189,6 +192,8 @@
+ # CONFIG_SERIAL_8250_AIROHA is not set
+ CONFIG_SERIAL_MCTRL_GPIO=y
+ CONFIG_SERIAL_OF_PLATFORM=y
++# CONFIG_SCHED_CORE is not set
++CONFIG_SCHED_SMT=y
+ CONFIG_SMP=y
+ CONFIG_SMP_UP=y
+ CONFIG_SOCK_RX_QUEUE_MAPPING=y

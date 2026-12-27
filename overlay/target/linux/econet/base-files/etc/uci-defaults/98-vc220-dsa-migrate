@@ -1,6 +1,6 @@
 #!/bin/sh
 # DSA gecisinde mevcut /overlay icindeki br-lan 'eth0' portunu
-# yeni lan1/lan2/lan3/wan DSA portlarina otomatik tasir.
+# sadece lan1/lan2/lan3 DSA portlarina tasir. WAN bagimsiz kalir.
 
 [ -d /sys/class/net/lan1 ] || exit 0
 
@@ -12,9 +12,10 @@ while uci -q get network.@device[$IDX] >/dev/null 2>&1; do
 		PORTS="$(uci -q get network.@device[$IDX].ports)"
 		case " $PORTS " in
 		*" eth0 "*)
-			uci -q delete network.@device[$IDX].ports
-			for P in lan1 lan2 lan3 wan; do
-				[ -d "/sys/class/net/$P" ] && uci add_list network.@device[$IDX].ports="$P"
+			uci del_list network.@device[$IDX].ports=eth0 || exit 1
+			for P in lan1 lan2 lan3; do
+				case " $PORTS " in *" $P "*) continue ;; esac
+				uci add_list network.@device[$IDX].ports="$P" || exit 1
 			done
 			CHANGED=1
 			;;

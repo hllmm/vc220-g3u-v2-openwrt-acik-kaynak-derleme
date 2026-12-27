@@ -1,26 +1,8 @@
-From: VC220-G3u bring-up <noreply@localhost>
-Subject: [PATCH] mktplinkfw2: vc220g3u: exact kernel_len and total fw_length
+Subject: mktplinkfw2: VC220-G3u v2 reject invalid LZMA and record exact lengths
 
-Two header fields were wrong for this board, both measured against the
-on-device NAND dump (tclinux partition at 0x1e0000, captured with OOB).
-
-kernel_len: the stock bootloader reads exactly kernel_len bytes from
-flash and hands them to its LZMA decoder, so the field has to hold the
-length of the LZMA-ALONE stream itself, not the padded kernel partition
-size.  Stock dump: kernel_len=0x15774c and the stream at 0x1e0200
-consumes exactly 0x15774c bytes (eof, no unused input).
-
-fw_length: the field is the TOTAL image length including the 0x200-byte
-header, and it is the upper bound of the range covered by the image CRC
-at 0x98.  Stock dump: fw_length=0x1220000 and
-~crc32(dump[0x200 .. fw_length]) is 0xca7344ff, exactly the stored
-crc_98; the flash past 0x1e0000+0x1220000 reads back 0xff, so the image
-really ends there.  With the flash partition size in this field the CRC
-range is wrong and the CRC can never validate.
----
 --- a/src/mktplinkfw2.c
 +++ b/src/mktplinkfw2.c
-@@ -24,10 +24,59 @@
+@@ -24,9 +24,58 @@
  #include <arpa/inet.h>
  #include <netinet/in.h>
  
@@ -29,7 +11,7 @@ range is wrong and the CRC can never validate.
  #include "md5.h"
  #include "mktplinkfw-lib.h"
  #include "cyg_crc.h"
- 
++
 +/*
 + * Length of the LZMA-ALONE stream at the start of buf, i.e. how many
 + * input bytes the decompressor actually consumes before it reaches the
@@ -76,10 +58,9 @@ range is wrong and the CRC can never validate.
 +
 +	return consumed;
 +}
-+
+ 
  struct fw_header {
  	uint32_t	version;			/* 0x00: header version */
- 	char		fw_version[48];			/* 0x04: fw version string */
 @@ -422,7 +471,25 @@
  
  	hdr->kernel_la = htonl(kernel_la);
@@ -107,32 +88,17 @@ range is wrong and the CRC can never validate.
  	hdr->kernel_ofs = htonl(sizeof(struct fw_header) + offset);
  	hdr->kernel_len = htonl(kernel_len);
  	if (!combined) {
-@@ -449,6 +516,28 @@
+@@ -442,6 +509,13 @@
  		}
  		hdr->rootfs_ofs = htonl(fs_ofs);
  		hdr->rootfs_len = htonl(len - fs_ofs);
 +
-+		/*
-+		 * kernel_len must be the LZMA stream length, not the padded
-+		 * kernel partition size.  The stock bootloader reads exactly
-+		 * kernel_len bytes from flash and hands them to its LZMA
-+		 * decoder; feeding it the padding as well is harmless for
-+		 * liblzma but the stock decoder stops at the declared end,
-+		 * so the value has to be exact.
-+		 */
-+		{
-+			uint32_t stream = lzma_stream_size(buf + sizeof(struct fw_header),
-+							   len - sizeof(struct fw_header));
-+
-+			if (stream > 0 && stream <= (uint32_t)(len - sizeof(struct fw_header))) {
-+				hdr->kernel_len = htonl(stream);
-+				DBG("kernel_len = %u (LZMA stream), padded slice was %u",
-+				    stream, kernel_len);
-+			} else {
-+				ERR("could not measure LZMA stream, keeping padded kernel_len %u",
-+				    kernel_len);
-+			}
++		uint32_t stream = lzma_stream_size(buf + sizeof(*hdr), fs_ofs - sizeof(*hdr));
++		if (!stream) {
++			ERR("invalid or oversized VC220 LZMA kernel");
++			exit(EXIT_FAILURE);
 +		}
++		hdr->kernel_len = htonl(stream);
  	}
  
  	hdr->unk2 = htonl(0);
@@ -142,7 +108,7 @@ range is wrong and the CRC can never validate.
  INCLUDE(GNUInstallDirs)
  INCLUDE(FindZLIB)
  INCLUDE(FindOpenSSL)
-+INCLUDE(FindLibLZMA)
++FIND_PACKAGE(LibLZMA REQUIRED)
  
  IF(NOT ZLIB_FOUND)
    MESSAGE(FATAL_ERROR "Unable to find zlib library.")

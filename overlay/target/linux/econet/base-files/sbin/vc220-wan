@@ -1,0 +1,62 @@
+#!/bin/sh
+# Change the uplink on a VC220 with the standard OpenWrt network layout.
+# Connect via LAN1..3. Credentials stay in LuCI, never in command arguments.
+set -eu
+
+fail() { echo "vc220-wan: $*" >&2; exit 1; }
+
+[ "$#" = 3 ] || fail "vc220-wan vdsl|ethernet pppoe|dhcp 1..4094|untagged"
+case "$1" in
+	vdsl) dev=eth1 ;;
+	ethernet) dev=wan ;;
+	*) fail "Beklenen bağlantı vdsl veya ethernet" ;;
+esac
+case "$2" in pppoe|dhcp) ;; *) fail "Geçersiz protokol" ;; esac
+case "$3" in
+	untagged) ;;
+	''|0*|*[!0-9]*|?????*) fail "Geçersiz VLAN" ;;
+	*) [ "$3" -le 4094 ] || fail "Geçersiz VLAN"
+	   dev="$dev.$3" ;;
+esac
+
+[ "$(cat /tmp/sysinfo/board_name)" = tplink,vc220-g3u-v2 ] || fail "Yanlış cihaz"
+[ -d "/sys/class/net/${dev%%.*}" ] || fail "Ağ aygıtı bulunamadı"
+[ -z "$(uci changes network)" ] || fail "Önce bekleyen ağ değişikliklerini kaydedin veya geri alın"
+[ "$(uci -q get network.wan)" = interface ] || fail "WAN arayüzü eksik"
+[ "$(uci -q get network.wan.auto || echo 1)" != 0 ] || fail "WAN devre dışı. Önce AP modundan çıkın"
+
+# Only detach the physical uplink from the standard LAN bridge when
+# explicitly requested. Leave other bridge members and protocols alone.
+idx=0
+bridge=
+while uci -q get "network.@device[$idx]" >/dev/null; do
+	section="network.@device[$idx]"
+	ports=$(uci -q get "$section.ports" || true)
+	case " $ports " in
+		*" wan "*)
+			[ "$(uci -q get "$section.name")" = br-lan ] || fail "WAN özel bir köprüye bağlı"
+			case " $ports " in *" lan1 "*) ;; *) fail "LAN1 erişimi doğrulanamadı" ;; esac
+			bridge=$section ;;
+	esac
+	idx=$((idx + 1))
+done
+
+trap 'uci -q revert network || true' EXIT
+if [ "$1" = ethernet ] && [ -n "$bridge" ]; then
+	uci del_list "$bridge.ports=wan"
+fi
+uci set "network.wan.device=$dev"
+uci set "network.wan.proto=$2"
+if [ "$2" = pppoe ]; then
+	uci set network.wan.ipv6=1
+	dev6=@wan
+else
+	uci -q delete network.wan.ipv6 || true
+	dev6=$dev
+fi
+if uci -q get network.wan6 >/dev/null; then
+	uci set "network.wan6.device=$dev6"
+fi
+uci commit network
+trap - EXIT
+echo "WAN kaydedildi ($dev, $2). LuCI'de sağlayıcı bilgilerini kontrol edip yeniden başlatın."

@@ -6,7 +6,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OWRT_DIR="${1:-$HOME/openwrt-vc220-build}"
 JOBS="${JOBS:-$(nproc)}"
 
-"$ROOT_DIR/scripts/hazirla.sh" "$OWRT_DIR"
+bash "$ROOT_DIR/scripts/hazirla.sh" "$OWRT_DIR"
 
 echo
 echo "[*] Kaynak arşivler indiriliyor (-j$JOBS)..."
@@ -22,9 +22,24 @@ if [ ! -f "$OUT_BIN" ]; then
     exit 1
 fi
 
-mkdir -p "$ROOT_DIR/cikti"
-cp -f "$OUT_BIN" "$ROOT_DIR/cikti/openwrt-vc220-g3u-v2-sysupgrade.bin"
-sha256sum "$OUT_BIN" | tee "$ROOT_DIR/cikti/SHA256SUMS"
+OUT_DIR="$ROOT_DIR/cikti"
+NAME=openwrt-vc220-g3u-v2-sysupgrade.bin
+mkdir -p "$OUT_DIR"
+stage="$(mktemp -d "$OUT_DIR/.kontrol.XXXXXXXX")"
+trap 'rm -f "$stage/check" "$stage/$NAME" "$stage/SHA256SUMS"; rmdir "$stage"' EXIT
+cp "$OUT_BIN" "$stage/$NAME"
+cc -std=c99 -O2 -Wall -Wextra \
+    "$ROOT_DIR/overlay/package/utils/vc220-check/src/vc220-check.c" -o "$stage/check"
+pebs="$("$stage/check" "$stage/$NAME")"
+echo "[*] Doğrulanan UBI blok sayısı: $pebs"
+(
+    cd "$stage"
+    sha256sum "$NAME" > SHA256SUMS
+    sha256sum -c SHA256SUMS
+)
+mv -f "$stage/$NAME" "$OUT_DIR/$NAME"
+mv -f "$stage/SHA256SUMS" "$OUT_DIR/SHA256SUMS"
+(cd "$OUT_DIR" && sha256sum -c SHA256SUMS)
 
 echo
 echo "============================================================"

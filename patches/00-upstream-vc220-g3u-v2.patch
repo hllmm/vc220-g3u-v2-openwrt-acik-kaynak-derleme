@@ -11,162 +11,9 @@ index 356d006..b68bb70 100644
  
  define KernelPackage/econet-eth/description
 diff --git a/package/kernel/mt76/Makefile b/package/kernel/mt76/Makefile
-index d880b9c..782ac1e 100644
+index d880b9c..952e7fd 100644
 --- a/package/kernel/mt76/Makefile
 +++ b/package/kernel/mt76/Makefile
-@@ -3,7 +3,7 @@ include $(TOPDIR)/rules.mk
- PKG_NAME:=mt76
- PKG_RELEASE=1
- 
--PKG_LICENSE:=BSD-3-Clause-Clear
-+PKG_LICENSE:=BSD-3-Clause-Clea
- PKG_LICENSE_FILES:=
- 
- PKG_SOURCE_URL:=https://github.com/openwrt/mt76
-@@ -54,7 +54,7 @@ endef
- 
- define KernelPackage/mt76-core
-   $(KernelPackage/mt76-default)
--  TITLE:=MediaTek MT76xx wireless driver
-+  TITLE:=MediaTek MT76xx wireless drive
-   HIDDEN:=1
-   FILES:=\
- 	$(PKG_BUILD_DIR)/mt76.ko
-@@ -95,7 +95,7 @@ endef
- 
- define KernelPackage/mt76x0e
-   $(KernelPackage/mt76-default)
--  TITLE:=MediaTek MT76x0E wireless driver
-+  TITLE:=MediaTek MT76x0E wireless drive
-   DEPENDS+=@PCI_SUPPORT +kmod-mt76x0-common
-   FILES:=\
- 	$(PKG_BUILD_DIR)/mt76x0/mt76x0e.ko
-@@ -104,7 +104,7 @@ endef
- 
- define KernelPackage/mt76x0u
-   $(KernelPackage/mt76-default)
--  TITLE:=MediaTek MT76x0U wireless driver
-+  TITLE:=MediaTek MT76x0U wireless drive
-   DEPENDS+=+kmod-mt76x0-common +kmod-mt76x02-usb
-   FILES:=\
- 	$(PKG_BUILD_DIR)/mt76x0/mt76x0u.ko
-@@ -121,7 +121,7 @@ endef
- 
- define KernelPackage/mt76x2u
-   $(KernelPackage/mt76-default)
--  TITLE:=MediaTek MT76x2U wireless driver
-+  TITLE:=MediaTek MT76x2U wireless drive
-   DEPENDS+=+kmod-mt76x2-common +kmod-mt76x02-usb
-   FILES:=\
- 	$(PKG_BUILD_DIR)/mt76x2/mt76x2u.ko
-@@ -130,7 +130,7 @@ endef
- 
- define KernelPackage/mt76x2
-   $(KernelPackage/mt76-default)
--  TITLE:=MediaTek MT76x2 wireless driver
-+  TITLE:=MediaTek MT76x2 wireless drive
-   DEPENDS+=@PCI_SUPPORT +kmod-mt76x2-common
-   FILES:=\
- 	$(PKG_BUILD_DIR)/mt76x2/mt76x2e.ko
-@@ -139,7 +139,7 @@ endef
- 
- define KernelPackage/mt7603
-   $(KernelPackage/mt76-default)
--  TITLE:=MediaTek MT7603 wireless driver
-+  TITLE:=MediaTek MT7603 wireless drive
-   DEPENDS+=@PCI_SUPPORT +kmod-mt76-core
-   FILES:=\
- 	$(PKG_BUILD_DIR)/mt7603/mt7603e.ko
-@@ -178,7 +178,7 @@ endef
- 
- define KernelPackage/mt7615e
-   $(KernelPackage/mt76-default)
--  TITLE:=MediaTek MT7615e wireless driver
-+  TITLE:=MediaTek MT7615e wireless drive
-   DEPENDS+=@PCI_SUPPORT +kmod-mt7615-common
-   FILES:= $(PKG_BUILD_DIR)/mt7615/mt7615e.ko
-   AUTOLOAD:=$(call AutoProbe,mt7615e)
-@@ -211,7 +211,7 @@ endef
- 
- define KernelPackage/mt7663s
-   $(KernelPackage/mt76-default)
--  TITLE:=MediaTek MT7663s wireless driver
-+  TITLE:=MediaTek MT7663s wireless drive
-   DEPENDS+=+kmod-mt76-sdio +kmod-mt7615-common +kmod-mt7663-usb-sdio
-   FILES:= \
- 	$(PKG_BUILD_DIR)/mt7615/mt7663s.ko
-@@ -220,7 +220,7 @@ endef
- 
- define KernelPackage/mt7663u
-   $(KernelPackage/mt76-default)
--  TITLE:=MediaTek MT7663u wireless driver
-+  TITLE:=MediaTek MT7663u wireless drive
-   DEPENDS+=+kmod-mt76-usb +kmod-mt7615-common +kmod-mt7663-usb-sdio
-   FILES:= $(PKG_BUILD_DIR)/mt7615/mt7663u.ko
-   AUTOLOAD:=$(call AutoProbe,mt7663u)
-@@ -234,7 +234,7 @@ endef
- 
- define KernelPackage/mt7915e
-   $(KernelPackage/mt76-default)
--  TITLE:=MediaTek MT7915e wireless driver
-+  TITLE:=MediaTek MT7915e wireless drive
-   DEPENDS+=@PCI_SUPPORT +kmod-mt76-connac +kmod-hwmon-core +kmod-thermal +@DRIVER_11AX_SUPPORT +@KERNEL_RELAY
-   FILES:= $(PKG_BUILD_DIR)/mt7915/mt7915e.ko
-   AUTOLOAD:=$(call AutoProbe,mt7915e)
-@@ -294,7 +294,7 @@ endef
- 
- define KernelPackage/mt7921u
-   $(KernelPackage/mt76-default)
--  TITLE:=MediaTek MT7921U wireless driver
-+  TITLE:=MediaTek MT7921U wireless drive
-   DEPENDS+=+kmod-mt792x-usb +kmod-mt7921-common
-   FILES:= $(PKG_BUILD_DIR)/mt7921/mt7921u.ko
-   AUTOLOAD:=$(call AutoProbe,mt7921u)
-@@ -302,7 +302,7 @@ endef
- 
- define KernelPackage/mt7921s
-   $(KernelPackage/mt76-default)
--  TITLE:=MediaTek MT7921S wireless driver
-+  TITLE:=MediaTek MT7921S wireless drive
-   DEPENDS+=+kmod-mt76-sdio +kmod-mt7921-common
-   FILES:= $(PKG_BUILD_DIR)/mt7921/mt7921s.ko
-   AUTOLOAD:=$(call AutoProbe,mt7921s)
-@@ -310,7 +310,7 @@ endef
- 
- define KernelPackage/mt7921e
-   $(KernelPackage/mt76-default)
--  TITLE:=MediaTek MT7921e wireless driver
-+  TITLE:=MediaTek MT7921e wireless drive
-   DEPENDS+=@PCI_SUPPORT +kmod-mt7921-common
-   FILES:= $(PKG_BUILD_DIR)/mt7921/mt7921e.ko
-   AUTOLOAD:=$(call AutoProbe,mt7921e)
-@@ -318,7 +318,7 @@ endef
- 
- define KernelPackage/mt7996e
-   $(KernelPackage/mt76-default)
--  TITLE:=MediaTek MT7996E wireless driver
-+  TITLE:=MediaTek MT7996E wireless drive
-   DEPENDS+=@PCI_SUPPORT +kmod-mt76-connac +kmod-hwmon-core +@DRIVER_11AX_SUPPORT \
-   	   +@KERNEL_RELAY +@DRIVER_11BE_SUPPORT
-   FILES:= $(PKG_BUILD_DIR)/mt7996/mt7996e.ko
-@@ -377,7 +377,7 @@ endef
- 
- define KernelPackage/mt7925u
-   $(KernelPackage/mt76-default)
--  TITLE:=MediaTek MT7925U wireless driver
-+  TITLE:=MediaTek MT7925U wireless drive
-   DEPENDS+=+kmod-mt792x-usb +kmod-mt7925-common
-   FILES:= $(PKG_BUILD_DIR)/mt7925/mt7925u.ko
-   AUTOLOAD:=$(call AutoProbe,mt7925u)
-@@ -385,7 +385,7 @@ endef
- 
- define KernelPackage/mt7925e
-   $(KernelPackage/mt76-default)
--  TITLE:=MediaTek MT7925e wireless driver
-+  TITLE:=MediaTek MT7925e wireless drive
-   DEPENDS+=@PCI_SUPPORT +kmod-mt7925-common
-   FILES:= $(PKG_BUILD_DIR)/mt7925/mt7925e.ko
-   AUTOLOAD:=$(call AutoProbe,mt7925e)
 @@ -414,6 +414,8 @@ ifdef CONFIG_PACKAGE_MAC80211_MESH
    NOSTDINC_FLAGS += -DCONFIG_MAC80211_MESH
  endif
@@ -177,21 +24,22 @@ index d880b9c..782ac1e 100644
    NOSTDINC_FLAGS += -DCONFIG_NL80211_TESTMODE
    PKG_MAKE_FLAGS += CONFIG_NL80211_TESTMODE=y
 diff --git a/target/linux/econet/base-files/etc/board.d/02_network b/target/linux/econet/base-files/etc/board.d/02_network
-index 748154e..574bbcd 100644
+index 748154e..5974d97 100644
 --- a/target/linux/econet/base-files/etc/board.d/02_network
 +++ b/target/linux/econet/base-files/etc/board.d/02_network
-@@ -7,6 +7,10 @@ econet_setup_interfaces()
+@@ -7,6 +7,11 @@ econet_setup_interfaces()
  	local board="$1"
  
  	case "$board" in
 +	tplink,vc220-g3u-v2)
-+		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 wan" "eth1.35"
++		ucidef_set_interface_lan "lan1 lan2 lan3"
++		ucidef_set_interface_wan "eth1.35" "pppoe"
 +		ucidef_add_vdsl_modem "a" "av" "ptm"
 +		;;
  	*)
  		# econet lacks DSA support now
  		ucidef_set_interface_lan "eth0"
-@@ -26,6 +30,14 @@ econet_setup_macs()
+@@ -26,6 +31,14 @@ econet_setup_macs()
  		wan_mac="$(get_mac_gs3101)"
  		[ -n "$wan_mac" ] && lan_mac="$(macaddr_add $wan_mac 1)"
  		;;
@@ -225,61 +73,47 @@ index 79dbc9b..e80628a 100755
  	mac=$(get_mac_gs3101)
  	[ -n "$mac" ] && echo "$(macaddr_add $mac 2)" > /sys${DEVPATH}/macaddress
 diff --git a/target/linux/econet/base-files/lib/upgrade/platform.sh b/target/linux/econet/base-files/lib/upgrade/platform.sh
-index f847865..976dad7 100644
+index f847865..bad6254 100644
 --- a/target/linux/econet/base-files/lib/upgrade/platform.sh
 +++ b/target/linux/econet/base-files/lib/upgrade/platform.sh
-@@ -1,3 +1,164 @@
-+vc220_ubi_peb_count() {
-+	local img="$1"
-+	local peb=0 off hdr
-+	# Strip trailing UBI EOF-marker PEBs (ubinize -E 5) so ubiformat + reboot does not wipe rootfs_data
-+	while true; do
-+		off=$((4325376 + peb * 131072))
-+		hdr=$(hexdump -s "$off" -n 8 -v -e '1/1 "%02x"' "$img" 2>/dev/null)
-+		case "$hdr" in
-+		55424923*) ;;
-+		*) break ;;
-+		esac
-+		case "$hdr" in
-+		55424923??454f46) break ;;
-+		esac
-+		peb=$((peb + 1))
-+	done
-+	echo "$peb"
-+}
+@@ -1,3 +1,151 @@
++RAMFS_COPY_BIN="$RAMFS_COPY_BIN /sbin/vc220-check"
 +
 +vc220_ubi_cat() {
-+	if [ "${VC220_UBI_PEBS:-0}" -gt 0 ] 2>/dev/null; then
-+		dd bs=131072 skip=33 count="$VC220_UBI_PEBS" 2>/dev/null
-+	else
-+		dd bs=4096 skip=1056 2>/dev/null
-+	fi
++	[ "$VC220_UBI_PEBS" -gt 0 ] || return 1
++	dd bs=131072 skip=33 count="$VC220_UBI_PEBS" 2>/dev/null
 +}
 +
-+vc220_is_raw_image() {
-+	local hdr ubi_hdr
-+	hdr=$(dd if="$1" bs=4 count=1 2>/dev/null | hexdump -v -e '1/1 "%02x"')
-+	[ "$hdr" = "03000003" ] || return 1
-+	ubi_hdr=$(dd if="$1" bs=4096 skip=1056 count=1 2>/dev/null | dd bs=4 count=1 2>/dev/null | hexdump -v -e '1/1 "%02x"')
-+	[ "$ubi_hdr" = "55424923" ]
++vc220_partition() {
++	local idx dir
++	idx=$(find_mtd_index "$1")
++	[ -n "$idx" ] && [ -c "/dev/mtd$idx" ] || return 1
++	dir="/sys/class/mtd/mtd$idx"
++	[ "$(cat "$dir/offset")" = "$2" ] &&
++		[ "$(cat "$dir/size")" = "$3" ] &&
++		[ "$(cat "$dir/erasesize")" = "131072" ] &&
++		[ "$(cat "$dir/writesize")" = "2048" ]
 +}
 +
-+vc220_active_kern_part() {
-+	local idx cfg_mtd flag
-+	idx=$(find_mtd_index "config")
-+	if [ -n "$idx" ] && [ -r "/dev/mtd${idx}" ]; then
-+		cfg_mtd="/dev/mtd${idx}"
-+	else
-+		cfg_mtd=$(find_mtd_part "config")
-+	fi
-+	if [ -n "$cfg_mtd" ]; then
-+		flag=$(dd if="$cfg_mtd" bs=1 skip=524288 count=1 2>/dev/null | hexdump -v -e '1/1 "%02x"')
-+		if [ "$flag" = "30" ]; then
-+			echo "tclinux"
-+			return
-+		fi
-+	fi
-+	echo "tclinux_2"
++vc220_preflight() {
++	local idx
++	VC220_UBI_PEBS=$(/sbin/vc220-check "$1") || return 1
++	[ "$VC220_UBI_PEBS" -ge 3 ] || return 1
++	vc220_partition config $((0xa0000)) $((0x100000)) &&
++		vc220_partition tclinux_2 $((0x23e0000)) $((0x420000)) &&
++		vc220_partition ubi $((0x2800000)) $((0x4de0000)) &&
++		vc220_mtd_is_writable tclinux_2 && vc220_mtd_is_writable ubi || {
++			echo "VC220: unexpected NAND partition layout or permissions" >&2
++			return 1
++		}
++	idx=$(find_mtd_index config)
++	VC220_BOOT=$(dd if="/dev/mtd$idx" bs=1 skip=524288 count=1 2>/dev/null) || return 1
++	case "$VC220_BOOT" in
++		1) return 0 ;;
++		0) vc220_mtd_is_writable config &&
++			command -v flash_erase >/dev/null && command -v nandwrite >/dev/null ;;
++		*) echo "VC220: cannot determine boot slot" >&2; return 1 ;;
++	esac
 +}
 +
 +vc220_mtd_is_writable() {
@@ -356,9 +190,10 @@ index f847865..976dad7 100644
 +	local conf_tar="/tmp/sysupgrade.tgz"
 +	local ubidev ubivol
 +
-+	if [ -n "$UPGRADE_BACKUP" ] && [ -f "$UPGRADE_BACKUP" ] && [ ! -f "$conf_tar" ]; then
-+		cp -f "$UPGRADE_BACKUP" "$conf_tar" 2>/dev/null || true
++	if [ -n "$UPGRADE_BACKUP" ] && [ "$UPGRADE_BACKUP" != "$conf_tar" ]; then
++		cp -f "$UPGRADE_BACKUP" "$conf_tar" || return 1
 +	fi
++	[ -f "$conf_tar" ] || [ -z "$UPGRADE_BACKUP" ] || return 1
 +	[ -f "$conf_tar" ] || return 0
 +
 +	ubidev=$(nand_find_ubi "$CI_UBIPART")
@@ -393,75 +228,97 @@ index f847865..976dad7 100644
  platform_check_image() {
  	local board=$(board_name)
  
-@@ -5,6 +166,11 @@ platform_check_image() {
+@@ -5,6 +153,10 @@ platform_check_image() {
  	chinamobile,gs3101)
  		return 0
  		;;
 +	tplink,vc220-g3u-v2)
-+		vc220_is_raw_image "$1" && return 0
-+		nand_do_platform_check "$board" "$1"
++		vc220_preflight "$1"
 +		return $?
 +		;;
  	esac
  
  	return 1
-@@ -18,5 +184,51 @@ platform_do_upgrade() {
+@@ -18,5 +170,47 @@ platform_do_upgrade() {
  		CI_KERNPART="tclinux_kernel"
  		nand_do_upgrade "$1"
  		;;
 +	tplink,vc220-g3u-v2)
-+		CI_UBIPART="ubi"
-+		if vc220_is_raw_image "$1"; then
-+			local kern_part=$(vc220_active_kern_part)
-+			local need_bootflag_1=0
-+			if [ "$kern_part" = "tclinux" ] && ! vc220_mtd_is_writable "tclinux"; then
-+				if vc220_mtd_is_writable "tclinux_2" && vc220_mtd_is_writable "config"; then
-+					echo "tclinux is read-only (Klasik boot_flag=0); migrating kernel to tclinux_2 and boot_flag to 1..."
-+					kern_part="tclinux_2"
-+					need_bootflag_1=1
-+				else
-+					echo "tclinux is read-only and fallback tclinux_2/config is not writable"
-+					nand_do_upgrade_failed
-+				fi
-+			fi
-+			VC220_UBI_PEBS=$(vc220_ubi_peb_count "$1")
-+			export VC220_UBI_PEBS
-+			echo "Upgrading kernel on $kern_part (0x420000 bytes, UBI PEBs=${VC220_UBI_PEBS:-all})..."
-+			if ! dd if="$1" bs=4096 count=1056 2>/dev/null | mtd write - "$kern_part"; then
-+				echo "Kernel flash failed on $kern_part"
-+				nand_do_upgrade_failed
-+			fi
-+			sync
-+			# Wait briefly for lazy-unmounted /rom and /overlay refs to drop before ubiblock -r
-+			sleep 2
-+			umount -f /dev/ubiblock0_0 2>/dev/null || true
-+			umount -f /dev/ubi0_1 2>/dev/null || true
-+			local utry=0
-+			while [ -e /dev/ubiblock0_0 ] && [ "$utry" -lt 10 ]; do
-+				ubiblock -r /dev/ubi0_0 2>/dev/null && break
-+				sleep 1
-+				utry=$((utry + 1))
-+			done
-+			if nand_do_flash_file "$1" "vc220_ubi_cat"; then
-+				vc220_restore_config || true
-+				if [ "$need_bootflag_1" -eq 1 ]; then
-+					vc220_set_bootflag_1 || nand_do_upgrade_failed
-+				fi
-+				nand_do_upgrade_success
-+			fi
-+			nand_do_upgrade_failed
-+		else
-+			CI_KERNPART="none"
-+			nand_do_upgrade "$1"
-+		fi
++		vc220_upgrade "$1" && nand_do_upgrade_success
++		nand_do_upgrade_failed
 +		;;
  	esac
  }
++
++vc220_upgrade() {
++	local idx expected actual utry=0
++	# Repeat in ramfs, even when the caller forced the upgrade.
++	vc220_preflight "$1" || return 1
++	CI_UBIPART=ubi
++	idx=$(find_mtd_index tclinux_2)
++	[ -n "$idx" ] || return 1
++	if [ -n "$UPGRADE_BACKUP" ]; then
++		[ -s "$UPGRADE_BACKUP" ] && tar -tzf "$UPGRADE_BACKUP" >/dev/null || return 1
++	fi
++
++	# Always leave the factory kernel alone. Verify the written region
++	# before formatting UBI or changing the boot flag.
++	expected=$(dd if="$1" bs=131072 count=33 2>/dev/null | md5sum) || return 1
++	dd if="$1" bs=131072 count=33 2>/dev/null | mtd write - tclinux_2 || return 1
++	sync
++	actual=$(dd if="/dev/mtd$idx" bs=131072 count=33 2>/dev/null | md5sum) || return 1
++	[ -n "$actual" ] && [ "$actual" = "$expected" ] || {
++		echo "VC220: kernel read-back failed" >&2
++		return 1
++	}
++
++	sleep 2
++	umount -f /dev/ubiblock0_0 2>/dev/null || true
++	umount -f /dev/ubi0_1 2>/dev/null || true
++	while [ -e /dev/ubiblock0_0 ] && [ "$utry" -lt 10 ]; do
++		ubiblock -r /dev/ubi0_0 2>/dev/null && break
++		sleep 1
++		utry=$((utry + 1))
++	done
++	nand_upgrade_ubinized "$1" vc220_ubi_cat || return 1
++	vc220_restore_config || return 1
++	if [ "$VC220_BOOT" = 0 ]; then
++		vc220_set_bootflag_1 || return 1
++	fi
++	return 0
++}
 diff --git a/target/linux/econet/base-files/sbin/en75_chboot b/target/linux/econet/base-files/sbin/en75_chboot
-index 42eefcd..f6cdb01 100755
+index 42eefcd..875baff 100755
 --- a/target/linux/econet/base-files/sbin/en75_chboot
 +++ b/target/linux/econet/base-files/sbin/en75_chboot
-@@ -102,6 +102,15 @@ switch() {
+@@ -84,6 +84,13 @@ switch() {
+     echo "Switching boot flag to $switch_to"
+     file=$(mktemp)
+     read_nand
++    if [ "$(board_name)" = "tplink,vc220-g3u-v2" ]; then
++        [ "$(wc -c < "$file")" -eq "$block_size" ] || { rm -f "$file"; exit 1; }
++        case "$(dd if="$file" bs=1 count=1 2>/dev/null | to_hex)" in
++            30|31) ;;
++            *) echo "Unknown boot flag" >&2; rm -f "$file"; exit 1 ;;
++        esac
++    fi
+     if [ "$switch_to" = "factory" ]; then
+         echo "$code_factory" | from_hex | \
+             dd "of=$file" bs=1 "seek=$code_offset" conv=notrunc 2>/dev/null
+@@ -95,6 +102,12 @@ switch() {
+         exit 1
+     fi
+     write_nand
++    if [ "$(board_name)" = "tplink,vc220-g3u-v2" ]; then
++        sync
++        expected=$(md5sum < "$file")
++        actual=$(dd "if=$part" "bs=$block_size" "skip=$offset_blocks" count=1 2>/dev/null | md5sum)
++        [ "$actual" = "$expected" ] || { echo "Boot flag read-back failed" >&2; exit 1; }
++    fi
+     rm "$file"
+     echo "Flash write complete"
+     check
+@@ -102,6 +115,15 @@ switch() {
  
  main() {
      case "$(board_name)" in
@@ -709,7 +566,7 @@ index ae5449d..c8fd3cf 100644
  CONFIG_NVMEM=y
  CONFIG_NVMEM_LAYOUTS=y
 diff --git a/target/linux/econet/image/en751221.mk b/target/linux/econet/image/en751221.mk
-index ec96a5a..81eaca9 100644
+index ec96a5a..d293196 100644
 --- a/target/linux/econet/image/en751221.mk
 +++ b/target/linux/econet/image/en751221.mk
 @@ -92,3 +92,26 @@ define Device/zyxel_pmg5617ga
@@ -734,8 +591,8 @@ index ec96a5a..81eaca9 100644
 +  TPLINK_HWREVADD := 0x1
 +  TPLINK_HVERSION := 3
 +  IMAGES := sysupgrade.bin
-+  IMAGE/sysupgrade.bin := append-kernel | pad-to 4324864 | append-ubi | \
-+    tplink-v2-header
-+  DEVICE_PACKAGES := kmod-econet-eth kmod-ecnt-dmt-612 kmod-econet-ptm kmod-mt7603 kmod-mt7615e kmod-mt7663-firmware-ap wpad-basic-mbedtls kmod-usb3 kmod-usb-net-rtl8152 r8152-firmware kmod-usb-storage kmod-fs-vfat kmod-fs-ext4 ppp ppp-mod-pppoe luci luci-app-sqm luci-i18n-sqm-tr kmod-usb-printer p910nd luci-app-p910nd luci-i18n-p910nd-tr
++  IMAGE/sysupgrade.bin := append-kernel | check-size 4324864 | pad-to 4324864 | append-ubi | \
++    tplink-v2-header | check-size 34816k
++  DEVICE_PACKAGES := vc220-check kmod-econet-eth kmod-ecnt-dmt-612 kmod-econet-ptm kmod-mt7603 kmod-mt7615e kmod-mt7663-firmware-ap wpad-basic-mbedtls kmod-usb3 kmod-usb-net-rtl8152 r8152-firmware kmod-usb-storage kmod-fs-vfat kmod-fs-ext4 ppp ppp-mod-pppoe luci luci-app-sqm luci-i18n-sqm-tr kmod-usb-printer p910nd luci-app-p910nd luci-i18n-p910nd-tr
 +endef
 +TARGET_DEVICES += tplink_vc220-g3u-v2

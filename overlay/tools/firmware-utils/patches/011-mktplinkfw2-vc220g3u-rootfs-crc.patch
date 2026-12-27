@@ -1,40 +1,4 @@
-From: VC220-G3u V2 OpenWrt port
-Subject: mktplinkfw2: write rootfs geometry and image CRC for combined images
-
-The stock TP-Link bootloader on the EcoNet EN751221 boards also reads three
-header words that mktplinkfw2 leaves at 0xff for combined (-c) images:
-
-  0x7c rootfs_ofs   offset of the filesystem inside the image
-  0x80 rootfs_len   its length
-  0x98 image_crc    ~crc32 over the image body starting at 0x200
-
-For combined images mktplinkfw2 skips the rootfs pair on purpose, because the
-older VxWorks-style parser ignores it.  On this SoC family it does not: the
-bootloader derives the squashfs/UBI window from those two words.  The CRC word
-is not part of struct fw_header at all, so it was never written.
-
-Measured on stock images of this SoC family the stored CRC reproduces exactly
-with
-
-    crc = ~zlib.crc32(image[0x200:], 0) & 0xffffffff
-
-and in C that is
-
-    cyg_crc32_accumulate(0xffffffff, image + 0x200, len - 0x200)
-
-not ~cyg_crc32().  The field at 0x98 lies in the header (0x98 < 0x200), so it
-never pollutes the CRC input and needs no zeroing.  Negative controls
-(plain crc32, ~crc32(body, 0xffffffff), CRC over the whole file) all differ.
-
-Also write the fixed identifier block at 0x54..0x63, the 0xaa55aa55 marker at
-0x64 and the 0x03 low byte of the version word, all of which the stock images
-carry byte-identically.
-
-For combined images the UBI window is located by scanning the payload for the
-"UBI#" magic, so rootfs_ofs/rootfs_len describe that window.
-
-Gate everything behind FLAG_ROOTFS_CRC_IN_HDR, bound to the vc220g3u layout
-only, so every other board keeps byte-identical output.
+Subject: mktplinkfw2: VC220-G3u v2 require UBI at 0x420000 and write body CRC
 
 --- a/src/mktplinkfw2.c
 +++ b/src/mktplinkfw2.c
@@ -76,25 +40,18 @@ only, so every other board keeps byte-identical output.
  	ver_len = strlen(version);
  	if (ver_len > (sizeof(hdr->fw_version) - 1))
  		ver_len = sizeof(hdr->fw_version) - 1;
-@@ -423,10 +431,42 @@
+@@ -423,10 +431,35 @@
  		 */
  		hdr->rootfs_ofs = htonl(rootfs_ofs);
  		hdr->rootfs_len = htonl(rootfs_info.file_size);
 +	} else if (board->flags & FLAG_ROOTFS_CRC_IN_HDR) {
-+		/*
-+		 * Combined image: the filesystem (UBI or squashfs) sits
-+		 * directly after the kernel in the same blob.  The stock
-+		 * bootloader reads its window from these two words.
-+		 * We scan the body for the UBI magic ("UBI#") to find where
-+		 * the filesystem starts; if not found we leave 0.
-+		 */
-+		uint32_t fs_ofs = 0;
-+		uint32_t i;
-+		for (i = sizeof(struct fw_header); i + 4 < (uint32_t)len; i++) {
-+			if (memcmp(buf + i, "UBI#", 4) == 0) {
-+				fs_ofs = i;
-+				break;
-+			}
++		/* Must match the fixed kernel partition, including the header. */
++		const uint32_t fs_ofs = layout->rootfs_ofs;
++
++		if ((uint32_t)len > layout->fw_max_len || (uint32_t)len < fs_ofs + 4 ||
++		    len % 0x20000 || memcmp(buf + fs_ofs, "UBI#", 4)) {
++			ERR("invalid VC220 image length or UBI offset");
++			exit(EXIT_FAILURE);
 +		}
 +		hdr->rootfs_ofs = htonl(fs_ofs);
 +		hdr->rootfs_len = htonl(len - fs_ofs);
@@ -120,7 +77,7 @@ only, so every other board keeps byte-identical output.
  	hdr->unk4 = htons(0x55aa);
  	hdr->unk5 = 0xa5;
  
-@@ -443,6 +483,22 @@
+@@ -443,6 +476,22 @@
  	}
  
  	get_md5(buf, len, hdr->md5sum1);

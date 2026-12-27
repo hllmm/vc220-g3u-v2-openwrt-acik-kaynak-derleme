@@ -11,16 +11,15 @@ define KernelPackage/ecnt-dmt-612
   CATEGORY:=Kernel modules
   SUBMENU:=Network Devices
   DEPENDS:=@TARGET_econet_en751221
-  TITLE:=EcoNet EN751221 VDSL2/ADSL2+ DMT PHY (Relinked 6.12)
+  TITLE:=EcoNet EN751221 DMT PHY (relinked for 6.18)
   FILES:=$(PKG_BUILD_DIR)/ecnt_dmt_612.ko
   AUTOLOAD:=$(call AutoLoad,35,ecnt_dmt_612)
 endef
 
 define KernelPackage/ecnt-dmt-612/description
   TP-Link VC220-G3u v2 stok tc3162_dmt.ko VDSL2/ADSL2+ PHY ikilisini
-  Linux 6.12 cekirdegine ABI uyumluluk katmani ile baglar.
-  Derleme oncesi stok tc3162_dmt.ko dosyasini ./files/tc3162_dmt.ko
-  konumuna yerlestirin.
+  Linux 6.18 cekirdegine ABI uyumluluk katmani ile baglar.
+  Kapali kaynak modulu hazirla.sh SHA-256 ile denetler.
 endef
 
 define Build/Prepare

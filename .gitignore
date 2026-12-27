@@ -7,6 +7,14 @@ dl/
 *.bin
 *.img
 yedek*/
+kolay-kurulum-yerel/
+**/yedek_*/
+*.tar.gz
+*.tgz
+*.pem
+*.key
+.env
+.env.*
 conf*.bin
 __pycache__/
 *.py[cod]

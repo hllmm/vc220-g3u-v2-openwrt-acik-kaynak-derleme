@@ -6,6 +6,17 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OWRT_DIR="${1:-$ROOT_DIR/openwrt}"
 UPSTREAM_URL="${OPENWRT_REPO:-https://github.com/openwrt/openwrt.git}"
 UPSTREAM_COMMIT="ba9f212b567ee1cda360ba1fdb98629862ec974b"
+PROFILE=CONFIG_TARGET_econet_en751221_DEVICE_tplink_vc220-g3u-v2
+
+die() {
+    echo "[HATA] $*" >&2
+    exit 1
+}
+
+DSL_FILE=package/kernel/ecnt-dmt-612/files/tc3162_dmt.ko
+DSL_SHA=da9bf18f6088a0905b20037f01d2cbd8f67169225966bbb9a4358a201d8584d9
+printf '%s  %s\n' "$DSL_SHA" "$ROOT_DIR/overlay/$DSL_FILE" | sha256sum -c - ||
+    die "DSL modülü eksik veya doğrulanmış sürümle eşleşmiyor."
 
 echo "============================================================"
 echo " VC220-G3u v2 OpenWrt Kaynak Ağacı Hazırlanıyor"
@@ -23,9 +34,11 @@ case "$OWRT_DIR" in
 esac
 
 # 1. Upstream OpenWrt kaynağını sabit commit'e getir
-if [ ! -d "$OWRT_DIR/.git" ]; then
-    echo "[1/5] OpenWrt kaynak kodu indiriliyor ($UPSTREAM_COMMIT)..."
+if [ ! -e "$OWRT_DIR/.git" ]; then
     mkdir -p "$OWRT_DIR"
+    [ -z "$(find "$OWRT_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ] ||
+        die "Boş bir derleme dizini kullanın."
+    echo "[1/5] OpenWrt kaynak kodu indiriliyor ($UPSTREAM_COMMIT)..."
     git -C "$OWRT_DIR" init -b vc220-build
     git -C "$OWRT_DIR" remote add origin "$UPSTREAM_URL"
     if git -C "$OWRT_DIR" fetch --depth 1 origin "$UPSTREAM_COMMIT"; then
@@ -35,8 +48,15 @@ if [ ! -d "$OWRT_DIR/.git" ]; then
         git -C "$OWRT_DIR" fetch origin
         git -C "$OWRT_DIR" checkout -q "$UPSTREAM_COMMIT"
     fi
-else
-    echo "[1/5] Mevcut OpenWrt dizini doğrulandı: $OWRT_DIR"
+fi
+OWRT_DIR="$(cd "$OWRT_DIR" && pwd -P)"
+[ "$(git -C "$OWRT_DIR" rev-parse --verify HEAD)" = "$UPSTREAM_COMMIT" ] ||
+    die "Mevcut dizinin OpenWrt commit'i yanlış. Boş bir dizin seçin."
+keep_config=0
+if [ -s "$OWRT_DIR/.config" ]; then
+    grep -qxF "$PROFILE=y" "$OWRT_DIR/.config" ||
+        die "Mevcut .config başka bir hedefe ait. Boş bir dizin seçin."
+    keep_config=1
 fi
 
 # 2. Sabitlenmiş feeds.conf yerleştir ve feed'leri kur
@@ -45,6 +65,11 @@ tr -d '\r' < "$ROOT_DIR/feeds.conf.pinned" > "$OWRT_DIR/feeds.conf"
 (
     cd "$OWRT_DIR"
     ./scripts/feeds update packages luci
+    while read -r kind feed spec; do
+        [ "$kind" = src-git ] || continue
+        [ "$(git -C "feeds/$feed" rev-parse --verify HEAD)" = "${spec##*^}" ] ||
+            die "$feed kaynağının sürümü eşleşmiyor."
+    done < feeds.conf
     ./scripts/feeds install -a -p packages
     ./scripts/feeds install -a -p luci
 )
@@ -80,23 +105,26 @@ for f in \
     "$OWRT_DIR/target/linux/econet/base-files/etc/uci-defaults/99-vc220-defaults" \
     "$OWRT_DIR/target/linux/econet/base-files/etc/uci-defaults/99-vc220-ppe-fw4" \
     "$OWRT_DIR/target/linux/econet/base-files/lib/upgrade/platform.sh" \
+    "$OWRT_DIR/target/linux/econet/base-files/sbin/vc220-wan" \
     "$OWRT_DIR/target/linux/econet/base-files/sbin/en75_chboot"
 do
-    if [ -f "$f" ]; then
-        sed -i 's/\r$//' "$f"
-        chmod +x "$f"
-    fi
+    [ -f "$f" ] || die "Gerekli dosya bulunamadı: $f"
+    sed -i 's/\r$//' "$f"
+    chmod +x "$f"
 done
 
 # 5. Temiz yapılandırmayı uygula ve bağımlılıkları çöz
 echo "[5/5] Hedef yapılandırması (defconfig) uygulanıyor..."
-tr -d '\r' < "$ROOT_DIR/config/vc220-g3u-v2.diffconfig" > "$OWRT_DIR/.config"
+if [ "$keep_config" -eq 0 ]; then
+    tr -d '\r' < "$ROOT_DIR/config/vc220-g3u-v2.diffconfig" > "$OWRT_DIR/.config"
+fi
 make -C "$OWRT_DIR" defconfig
 
-grep -q "^CONFIG_TARGET_econet_en751221_DEVICE_tplink_vc220-g3u-v2=y" "$OWRT_DIR/.config" || {
-    echo "[HATA] Hedef profil .config içinde doğrulanamadı!" >&2
-    exit 1
-}
+for symbol in "$PROFILE" CONFIG_PACKAGE_vc220-check CONFIG_PACKAGE_nand-utils \
+    CONFIG_PACKAGE_kmod-econet-eth CONFIG_PACKAGE_kmod-ecnt-dmt-612 \
+    CONFIG_PACKAGE_kmod-econet-ptm CONFIG_PACKAGE_ppp-mod-pppoe; do
+    grep -qxF "$symbol=y" "$OWRT_DIR/.config" || die "Gerekli seçim eksik: $symbol"
+done
 
 echo
 echo "============================================================"

@@ -1,0 +1,249 @@
+Subject: [PATCH] mtd: support F50L1G41A on the VC220-G3u v2
+
+ESMT F50L1G41A (2Y), rev 1.7 pp. 16-17 and READ ID. Match all
+five bytes, as GigaDevice also uses c8:21. The bootloader stores
+the EN75 FDM bytes at 0,8,9,10 on this part. Do not interpret or
+program ECC bytes 1..7 as bad-block or mapping information.
+
+--- a/include/linux/mtd/spinand.h
++++ b/include/linux/mtd/spinand.h
+@@ -417,6 +417,7 @@
+ #define SPINAND_HAS_PROG_PLANE_SELECT_BIT		BIT(2)
+ #define SPINAND_HAS_READ_PLANE_SELECT_BIT		BIT(3)
+ #define SPINAND_NO_RAW_ACCESS				BIT(4)
++#define SPINAND_BBM_1BYTE				BIT(5)
+ 
+ /**
+  * struct spinand_ondie_ecc_conf - private SPI-NAND on-die ECC engine structure
+--- a/drivers/mtd/nand/spi/esmt.c
++++ b/drivers/mtd/nand/spi/esmt.c
+@@ -198,7 +198,46 @@
+ 		     SPINAND_ECCINFO(&f50l1g41lb_ooblayout, NULL)),
+ };
+ 
++/* Four 16-byte sections: reserved byte, 7 ECC bytes, 8 user bytes. */
++static int f50l1g41a_ooblayout_ecc(struct mtd_info *mtd, int section,
++				   struct mtd_oob_region *region)
++{
++	if (section >= ESMT_OOB_SECTION_COUNT)
++		return -ERANGE;
++
++	region->offset = section * 16 + 1;
++	region->length = 7;
++	return 0;
++}
++
++static int f50l1g41a_ooblayout_free(struct mtd_info *mtd, int section,
++				    struct mtd_oob_region *region)
++{
++	if (section >= ESMT_OOB_SECTION_COUNT)
++		return -ERANGE;
++
++	/* Keep the bootloader's FDM bytes 8..10 out of AUTO_OOB. */
++	region->offset = section * 16 + (section ? 8 : 11);
++	region->length = section ? 8 : 5;
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops f50l1g41a_ooblayout = {
++	.ecc = f50l1g41a_ooblayout_ecc,
++	.free = f50l1g41a_ooblayout_free,
++};
++
+ static const struct spinand_info esmt_c8_spinand_table[] = {
++	SPINAND_INFO("F50L1G41A",
++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x21, 0x7f,
++				0x7f, 0x7f),
++		     NAND_MEMORG(1, 2048, 64, 64, 1024, 20, 1, 1, 1),
++		     NAND_ECCREQ(1, 512),
++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
++					      &write_cache_variants,
++					      &update_cache_variants),
++		     SPINAND_BBM_1BYTE,
++		     SPINAND_ECCINFO(&f50l1g41a_ooblayout, NULL)),
+ 	SPINAND_INFO("F50L1G41LB",
+ 		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x01, 0x7f,
+ 				0x7f, 0x7f),
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -974,7 +974,7 @@
+ 	u8 marker[2] = { };
+ 	struct nand_page_io_req req = {
+ 		.pos = *pos,
+-		.ooblen = sizeof(marker),
++		.ooblen = (spinand->flags & SPINAND_BBM_1BYTE) ? 1 : sizeof(marker),
+ 		.ooboffs = 0,
+ 		.oobbuf.in = marker,
+ 		.mode = MTD_OPS_RAW,
+@@ -990,7 +990,7 @@
+ 		spinand_read_page(spinand, &req);
+ 	}
+ 
+-	if (marker[0] != 0xff || marker[1] != 0xff)
++	if (marker[0] != 0xff || (req.ooblen == 2 && marker[1] != 0xff))
+ 		return true;
+ 
+ 	return false;
+@@ -1018,7 +1018,7 @@
+ 	struct nand_page_io_req req = {
+ 		.pos = *pos,
+ 		.ooboffs = 0,
+-		.ooblen = sizeof(marker),
++		.ooblen = (spinand->flags & SPINAND_BBM_1BYTE) ? 1 : sizeof(marker),
+ 		.oobbuf.out = marker,
+ 		.mode = MTD_OPS_RAW,
+ 	};
+@@ -1406,6 +1406,10 @@
+ 		const struct spinand_info *info = &table[i];
+ 		const struct spi_mem_op *op;
+ 
++		if ((info->flags & SPINAND_BBM_1BYTE) &&
++		    !of_machine_is_compatible("tplink,vc220-g3u-v2"))
++			continue;
++
+ 		if (rdid_method != info->devid.method)
+ 			continue;
+ 
+@@ -1469,6 +1473,15 @@
+ 		return ret;
+ 	}
+ 
++	/* A short c8:21 match is ambiguous. Do not mount the VC220
++	 * using a different vendor's ECC map after an incomplete ID. */
++	if (of_machine_is_compatible("tplink,vc220-g3u-v2") &&
++	    spinand->id.data[0] == 0xc8 && spinand->id.data[1] == 0x21 &&
++	    !(spinand->flags & SPINAND_BBM_1BYTE)) {
++		dev_err(dev, "unconfirmed VC220 c8:21 NAND ID\n");
++		return -ENODEV;
++	}
++
+ 	if (nand->memorg.ntargets > 1 && !spinand->select_target) {
+ 		dev_err(dev,
+ 			"SPI NANDs with more than one die must implement ->select_target()\n");
+@@ -1719,7 +1732,12 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	mtk_bmt_attach(mtd);
++	/* Never expose unremapped partitions after a failed VC220 BMT scan. */
++	ret = mtk_bmt_attach(mtd);
++	if (ret && of_machine_is_compatible("tplink,vc220-g3u-v2")) {
++		spinand_cleanup(spinand);
++		return ret;
++	}
+ 	ret = mtd_device_register(mtd, NULL, 0);
+ 	if (ret)
+ 		goto err_spinand_cleanup;
+--- a/drivers/mtd/nand/en75_bmt.c
++++ b/drivers/mtd/nand/en75_bmt.c
+@@ -118,6 +118,8 @@
+ #include <linux/kernel.h>
+ #include <linux/slab.h>
+ #include <linux/sort.h>
++#include <linux/of.h>
++#include <linux/mtd/spinand.h>
+ #include <linux/types.h>
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
+@@ -258,6 +260,7 @@
+ 
+ struct en75_bmt_m {
+ 	struct bmt_desc *mtk;
++	bool split_fdm;
+ 
+ 	/* In-memory copy of the BBT */
+ 	struct bbt_table bbt;
+@@ -406,6 +409,25 @@
+ 	return true;
+ }
+ 
++/* FDM[0] marks a bad block. The last two bytes hold a mapping index. */
++static int en75_read_fdm(const struct en75_bmt_m *ctx, u32 page, u8 *fdm)
++{
++	u8 raw[11];
++	int ret;
++
++	if (!ctx->split_fdm)
++		return bbt_nand_read(page, ctx->mtk->data_buf, ctx->mtk->pg_size,
++				     fdm, 4);
++
++	ret = bbt_nand_read(page, ctx->mtk->data_buf, ctx->mtk->pg_size,
++			    raw, sizeof(raw));
++	if (ret)
++		return ret;
++	fdm[0] = raw[0];
++	memcpy(fdm + 1, raw + 8, 3);
++	return 0;
++}
++
+ /*
+  * Write
+  */
+@@ -418,6 +440,7 @@
+ 		   u8 *buf,
+ 		   bool oob)
+ {
++	u8 raw[11];
+ 	struct mtd_oob_ops ops = {
+ 		.mode = MTD_OPS_PLACE_OOB,
+ 		.ooboffs = 0,
+@@ -430,6 +453,16 @@
+ 
+ 	if (WARN_ON(!block_index_is_sane(ctx, bi, user_area)))
+ 		return -EINVAL;
++
++	if (oob && ctx->split_fdm) {
++		if (len != 4)
++			return -EINVAL;
++		memset(raw, 0xff, sizeof(raw));
++		raw[0] = buf[0];
++		memcpy(raw + 8, buf + 1, 3);
++		ops.ooblen = sizeof(raw);
++		ops.oobbuf = raw;
++	}
+ 
+ 	for (int i = 0; i < WRITE_TRIES; i++) {
+ 		ret = ctx->mtk->_write_oob(
+@@ -870,9 +903,7 @@
+ 		u8 fdm[4];
+ 		int ret;
+ 
+-		ret = bbt_nand_read(blk_pg(i),
+-				    ctx->mtk->data_buf, ctx->mtk->pg_size,
+-				    fdm, sizeof(fdm));
++		ret = en75_read_fdm(ctx, blk_pg(i), fdm);
+ 		if (ret < 0 || fdm_is_bad(fdm))
+ 			continue;
+ 
+@@ -918,9 +949,7 @@
+ 		if (is_mapped)
+ 			continue;
+ 
+-		ret = bbt_nand_read(blk_pg(i),
+-				    ctx->mtk->data_buf, ctx->mtk->pg_size,
+-				    fdm, sizeof(fdm));
++		ret = en75_read_fdm(ctx, blk_pg(i), fdm);
+ 		if (!ret) {
+ 			enum block_is_bad status = fdm_is_bad(fdm);
+ 
+@@ -1023,10 +1052,7 @@
+ 		}
+ 
+ 		for (int i = 0; i < INITIAL_READ_TRIES; i++) {
+-			ret = bbt_nand_read(blk_pg(cursor),
+-					    data_buf,
+-					   pg_size,
+-					    fdm, sizeof(fdm));
++			ret = en75_read_fdm(ctx, blk_pg(cursor), fdm);
+ 			if (!ret)
+ 				break;
+ 		}
+@@ -1224,6 +1250,8 @@
+ 	}
+ 	ctx->bbt_table_size = bbt_table_size;
+ 
++	ctx->split_fdm = of_machine_is_compatible("tplink,vc220-g3u-v2") &&
++		(mtd_to_spinand(ctx->mtk->mtd)->flags & SPINAND_BBM_1BYTE);
+ 	ret = r_scan_reserve(ctx);
+ 	if (ret)
+ 		return ret;

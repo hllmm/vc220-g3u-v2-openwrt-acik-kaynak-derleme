@@ -1,21 +1,29 @@
-# TP-Link VC220-G3u v2 — Açık Kaynak OpenWrt 6.18.39 Derleme Deposu
+# TP-Link VC220-G3u v2 — OpenWrt derleme kaynakları (Linux 6.18.39)
 
-Bu depo, **TP-Link VC220-G3u v2** (EcoNet EN751221) için sıfırdan temiz **OpenWrt 6.18.39** imajı derlemek ve kendi paket/sürücü geliştirmelerinizi eklemek için hazırlanmış katman (overlay + patch) kaynağıdır. Hiçbir kişisel ayar, PPPoE bilgisi, Wi-Fi şifresi, MAC adresi veya seri numarası içermez.
+[İsteğe bağlı çift VPE denemesi ve ölçüm rehberi](deneysel/dual-vpe/README.md) — DSL destekli ve yalnızca Ethernet kullanan iki profil ayrı dizinde derlenir. Bu sayfadaki standart derleme çift VPE yamalarını uygulamaz.
 
-> [!NOTE]
-> Hazır derlenmiş imajı bilgisayarınıza doğrudan kurmak için son kullanıcı kurulum deposunu kullanabilirsiniz:
-> **https://github.com/sarss58/vc220-g3u-v2-openwrt-kolay-kurulum**
+> **Deneysel sürüm.** Bir VC220-G3u v2 üzerinde iki çift VPE profili de açıldı ve Ethernet üzerinden PPPoE ile internete bağlandı. DSL profilinde DMT ve PTM sürücüleri yüklendi. Gerçek VDSL hattında senkron henüz sınanmadı. Stok TP-Link arayüzüne `sysupgrade.bin` yüklemeyin.
 
----
+Bu çalışma [sarss58'in derleme projesine](https://github.com/sarss58/vc220-g3u-v2-openwrt-acik-kaynak-derleme/tree/8f40639a4dbdd282c7eaa065118d4bbe4b98785a) dayanır. Fiber ve VDSL arasında geçiş yapmak için **çift VPE DSL** profilini seçin. `fiber` profili DSL sürücülerini içermez.
+
+| Amaç | Linux üzerinde proje kökünden çalıştırılacak komut |
+| --- | --- |
+| Çift VPE, Ethernet ve VDSL | `bash deneysel/dual-vpe/derle.sh dsl` |
+| Çift VPE, yalnızca Ethernet | `bash deneysel/dual-vpe/derle.sh fiber` |
+| Standart tek VPE, Ethernet ve VDSL | `bash scripts/derle.sh` |
+
+Bu depo bir OpenWrt ağacına uygulanacak sürücüleri, yamaları ve derleme ayarlarını içerir. Hedef donanım `VC220-G3u v2 00000001` ve EcoNet EN751221. Stok yazılımın `230301` olması tek başına NAND modelini doğrulamaz.
+
+[Kurulum öncesi kontroller ve test kapsamı](KONTROL.md) · [Bölüm haritası](MIMARI_VE_GELISTIRME.md) · [Ayrı kurulum projesi](https://github.com/sarss58/vc220-g3u-v2-openwrt-kolay-kurulum/tree/36cc7cf5a04fba877c46dd5e56ef745aa1bc41b2)
 
 ## Donanım ve İmaj Özellikleri
 
 - **SoC / Donanım:** EcoNet EN751221 (`VC220-G3u v2 00000001`), 128 MB RAM / 128 MB SPI-NAND
 - **Çekirdek & OpenWrt:** Linux `6.18.39` (baz OpenWrt commit: `ba9f212b567ee1cda360ba1fdb98629862ec974b`)
 - **Ağ & Hızlandırma:** MT7530 4-port DSA (`lan1`, `lan2`, `lan3`, `wan`), QDMA verim düzeltmeleri ve donanımsal PPE HWNAT / `fw4` VLAN offload
-- **DSL:** VDSL2 PTM + ADSL2+ (`ecnt_dmt_612` + `econet_ptm`) ve LuCI **Durum → xDSL** için canlı hat değerleri (`rpcd` `dsl.uc`)
+- **DSL:** VDSL2 PTM (`ecnt_dmt_612` + `econet_ptm`) ve LuCI **Durum → xDSL** için canlı hat değerleri (`rpcd` `dsl.uc`)
 - **Kablosuz (Wi-Fi):** 2.4 GHz (`MT7603E`) & 5 GHz (`MT7663`), ROM kalibrasyon + LED sürücüsü
-- **Paketler & Sistem:** Türkçe LuCI, SQM (`luci-app-sqm`), USB depolama (`vfat`/`ext4`), USB yazıcı sunucusu (`p910nd` + `luci-app-p910nd`), ayarları koruyan Dual-Boot `sysupgrade` (`tclinux_2` / `ubi`) ve stok yazılıma dönüş (`en75_chboot factory && reboot`)
+- **Paketler & Sistem:** Türkçe LuCI, SQM (`luci-app-sqm`), USB depolama (`vfat`/`ext4`), USB yazıcı sunucusu (`p910nd` + `luci-app-p910nd`), ayarları koruyan Dual-Boot `sysupgrade` (`tclinux_2` / `ubi`) ve stok yuvaya geçiş desteği. Geri dönüş için çalışan OpenWrt ve sağlam bir stok yuva gerekir
 
 ---
 
@@ -23,7 +31,7 @@ Bu depo, **TP-Link VC220-G3u v2** (EcoNet EN751221) için sıfırdan temiz **Ope
 
 | Dizin / Dosya | Açıklama |
 | --- | --- |
-| [`patches/00-upstream-vc220-g3u-v2.patch`](patches/00-upstream-vc220-g3u-v2.patch) | Ana OpenWrt çekirdek ağacındaki 9 dosya üzerinde yapılan minimal değişiklikler |
+| [`patches/00-upstream-vc220-g3u-v2.patch`](patches/00-upstream-vc220-g3u-v2.patch) | Ana OpenWrt çekirdek ağacındaki 9 dosya üzerinde yapılan değişiklikler |
 | [`overlay/`](overlay/) | VC220-G3u v2 için eklenen tüm yeni sürücüler, DTS, çekirdek yamaları, `base-files` ve `mktplinkfw2` yamaları |
 | [`config/vc220-g3u-v2.diffconfig`](config/vc220-g3u-v2.diffconfig) | Temiz hedef ve LuCI Türkçe yapılandırması (`make defconfig` için minimal fark) |
 | [`feeds.conf.pinned`](feeds.conf.pinned) | Doğrulanmış `packages` ve `luci` feed commit sabitlemesi |
@@ -33,43 +41,62 @@ Bu depo, **TP-Link VC220-G3u v2** (EcoNet EN751221) için sıfırdan temiz **Ope
 
 ---
 
-## Derleme Gereksinimleri (Ubuntu 22.04 / 24.04 veya WSL2)
+## Derleme gereksinimleri (Ubuntu veya WSL2)
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y build-essential clang flex bison g++ gawk \
-  gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev \
-  python3-setuptools rsync swig unzip zlib1g-dev file wget curl
+  gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev liblzma-dev \
+  python3-setuptools python3-dev rsync swig unzip zlib1g-dev file wget curl \
+  bzip2 patch perl ca-certificates xz-utils zstd time libelf-dev pkg-config \
+  uuid-runtime diffutils libdeflate-dev
 ```
 
 > **Windows / WSL2 Notu:** Derlemeyi `/mnt/c/...` (NTFS) altında çalıştırmak çok yavaştır ve büyük/küçük harf sorunlarına yol açabilir. Depoyu WSL içinde `$HOME/vc220-kaynak` gibi yerel Linux dosya sistemine alıp derleme dizini olarak da Linux yolunu kullanın.
 
 ---
 
-## Hızlı Derleme (Tek Komut)
+## Hızlı derleme
+
+İlk denemede boş bir derleme dizini kullanın. GitHub’dan yeniden indirilen orijinal kaynak bu yerel düzeltmeleri içermez. Hazırlık betiği mevcut ağacın commit’ini ve hedefini denetler. Uyumlu bir `.config` varsa paket seçimlerini korur. Farklı bir yama sürümü uygulanmış eski dizin yerine yeni bir dizin seçin.
 
 ```bash
-git clone https://github.com/sarss58/vc220-g3u-v2-openwrt-acik-kaynak-derleme.git ~/vc220-kaynak
+# Bu değiştirilmiş klasörü Linux ev dizininde ~/vc220-kaynak altına kopyalayın.
 cd ~/vc220-kaynak
 chmod +x scripts/hazirla.sh scripts/derle.sh
-./scripts/derle.sh ~/openwrt-vc220-build
+# WSL'de boşluk içeren Windows yollarını yalnızca derleme sırasında dışarıda bırakın.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  JOBS=9 ./scripts/derle.sh ~/openwrt-vc220-build
 ```
 
-Derleme tamamlandığında kurulum/yükseltme imajı `~/openwrt-vc220-build/bin/targets/econet/en751221/openwrt-econet-en751221-tplink_vc220-g3u-v2-squashfs-sysupgrade.bin` ve `cikti/openwrt-vc220-g3u-v2-sysupgrade.bin` konumunda oluşur.
+Derleme tamamlandığında OpenWrt yükseltme imajı `~/openwrt-vc220-build/bin/targets/econet/en751221/openwrt-econet-en751221-tplink_vc220-g3u-v2-squashfs-sysupgrade.bin` ve `cikti/openwrt-vc220-g3u-v2-sysupgrade.bin` konumunda oluşur.
 
 ---
+
+Kopyayı doğrulamak için kaynak dizininden `(cd cikti && sha256sum -c SHA256SUMS)` çalıştırın. Derleme başarısızsa önceki çalıştırmadan kalan imajı yeni çıktı sanmayın.
 
 ## Kendi Paketlerinizi Ekleyerek Özelleştirme (`menuconfig`)
 
 ```bash
 ./scripts/hazirla.sh ~/openwrt-vc220-build
-cd ~/openwrt-vc220-build
-make menuconfig
-make -j$(nproc)
+make -C ~/openwrt-vc220-build menuconfig
+./scripts/derle.sh ~/openwrt-vc220-build
 ```
 
----
+## WAN seçimi
 
-## Özel DSL PHY İkilisi Hakkında Not (`tc3162_dmt.ko`)
+Yeni kurulumda `lan1 lan2 lan3` yerel ağa ayrılır. VDSL için `eth1.35` üzerinde PPPoE seçilir. Kullanıcı adı ve parolayı LuCI üzerinden girin. VLAN 35 yalnızca sağlayıcınız kullanıyorsa uygundur. Fiziksel 4/WAN bağlantısı varsayılan olarak boşta kalır.
 
-EcoNet EN751221 xDSL donanımının kapalı kaynak DMT PHY bileşeni (`overlay/package/kernel/ecnt-dmt-612/files/tc3162_dmt.ko`), TP-Link VC220-G3u v2 stok yazılımından çıkarılan salt okunur çekirdek modülüdür ve yalnızca donanım uyumluluk katmanı (`ecnt_dmt_wrapper.c` + `prepare_dmt_obj.sh`) aracılığıyla Linux 6.18 ile yeniden bağlanır. Kendi stok modeminizin `/lib/modules/tc3162_dmt.ko` dosyasıyla doğrudan değiştirebilirsiniz; açık kaynak kalan tüm sarmalayıcı kodlar, PTM sürücüsü, DSA/PPE yamaları ve DTS tanımları özgürce incelenip geliştirilebilir.
+Aşağıdaki örneklerden yalnızca hattınıza uygun olanı bu kaynaklardan üretilmiş OpenWrt üzerinde kullanın. Önce ayarları yedekleyin ve LAN1 üzerinden bağlanın. Komutlar standart ağ düzeni içindir. Her komut WAN yapılandırmasını kaydeder. Karşılık gelen VLAN ve protokolü sağlayıcınızdan doğrulayın.
+
+```sh
+vc220-wan vdsl pppoe 35           # VDSL, VLAN 35
+vc220-wan ethernet dhcp untagged # Etiketsiz Ethernet, DHCP
+vc220-wan ethernet pppoe 35       # Ethernet, VLAN 35
+```
+
+Komuttan sonra LuCI'de WAN cihazını, varsa PPPoE bilgilerini ve WAN güvenlik duvarı bölgesini kontrol edin. Yeniden başlatın. ONT kablosunu ancak 4/WAN portunun `br-lan` dışında olduğunu doğruladıktan sonra takın. Önceki bir kurulumdan korunan ayarlar otomatik sıfırlanmaz. Mevcut yönlendiricinin arkasında erişim noktası kurulumu ayrı bir ağ düzenidir.
+
+## DSL bileşeni
+
+`tc3162_dmt.ko` kapalı kaynaklı bir stok modülüdür. Hazırlık betiği repodaki modülün SHA-256 değerini denetler. Bu kontrol modülün güvenliğini kanıtlamaz. Başka bir stok sürümden alınan modülde semboller ve ikili kalıplar farklı olabilir. İncelenmemiş modül değişimlerinde hazırlık durur.
