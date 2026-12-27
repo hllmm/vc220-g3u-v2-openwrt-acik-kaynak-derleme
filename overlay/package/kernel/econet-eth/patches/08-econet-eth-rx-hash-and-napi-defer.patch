@@ -1,0 +1,61 @@
+--- a/econet_qdma.c
++++ b/econet_qdma.c
+@@ -8,10 +8,20 @@
+ #include <net/dsa.h>
+ #include <linux/platform_device.h>
+ #include <linux/of_reserved_mem.h>
++#include <linux/jhash.h>
++#include <linux/module.h>
+ #include <linux/prefetch.h>
+ 
+ #define EN75_RX_HEADROOM	32
+ 
++static unsigned int rx_defer_irqs;
++module_param(rx_defer_irqs, uint, 0444);
++MODULE_PARM_DESC(rx_defer_irqs, "QDMA RX NAPI ertelenen donanim kesme sayisi (varsayilan 0)");
++
++static unsigned long rx_defer_ns;
++module_param(rx_defer_ns, ulong, 0444);
++MODULE_PARM_DESC(rx_defer_ns, "QDMA RX NAPI erteleme suresi ns (varsayilan 0)");
++
+ #include "asm-generic/int-ll64.h"
+ #include "linux/bitmap.h"
+ #include "linux/dev_printk.h"
+@@ -199,12 +209,17 @@
+ 	skb_mark_for_recycle(skb);
+ 	skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 
+-	if (unlikely(q->qdma->eth->ppe)) {
++	if (likely(q->qdma->eth->ppe)) {
++		u16 ppe_entry = get_erx_ppe_entry(&erx);
+ 		u8 crsn = get_erx_crsn(&erx);
+ 
++		if (likely(ppe_entry < EN75_PPE_ENTRIES))
++			skb_set_hash(skb, jhash_1word(ppe_entry, 0) | 1U,
++				     PKT_HASH_TYPE_L4);
++
+ 		if (unlikely(crsn == EN75_PPE_CRSN_HIT_UNBIND_RATE_REACH))
+ 			en75_ppe_check_skb(q->qdma->eth->ppe, skb,
+-					   get_erx_ppe_entry(&erx), crsn);
++					   ppe_entry, crsn);
+ 	}
+ 
+ 	sport = get_erx_sport(&erx);
+@@ -367,7 +382,7 @@
+ 		done += cur;
+ 	} while (cur && done < budget);
+ 
+-	if (done < budget && napi_complete(napi)) {
++	if (done < budget && napi_complete_done(napi, done)) {
+ 		union en75_irq_purpose purpose;
+ 		union irq_bit b;
+ 		
+@@ -1250,6 +1265,8 @@
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	qdma->napi_dev->threaded = false;
++	qdma->napi_dev->napi_defer_hard_irqs = rx_defer_irqs;
++	qdma->napi_dev->gro_flush_timeout = rx_defer_ns;
+ 	snprintf(qdma->napi_dev->name, sizeof qdma->napi_dev->name, "qdma%d_eth", id);
+ 
+ 	err = en75_init(eth->dev, qdma, irqs, num_irqs);

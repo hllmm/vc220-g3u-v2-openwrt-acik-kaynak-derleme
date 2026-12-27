@@ -1,0 +1,184 @@
+--- a/econet_ppe.h
++++ b/econet_ppe.h
+@@ -234,6 +234,7 @@
+ 
+ struct en75_ppe_stats {
+ 	u64 rx_unbind_rate;
++	u64 check_skip;
+ 	u64 bind_ok;
+ 	u64 bind_miss;
+ 	u64 flow_add;
+@@ -250,6 +251,9 @@
+ 	struct en75_foe_entry *foe_table;
+ 	dma_addr_t foe_phys;
+ 
++	u32 *foe_check;
++	u32 active_flows;
++	u16 flow_gen;
+ 	struct rhashtable flow_table;
+ 	struct hlist_head sw_buckets[EN75_PPE_SW_BUCKETS];
+ 
+--- a/econet_ppe.c
++++ b/econet_ppe.c
+@@ -14,6 +14,7 @@
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
+ #include <linux/jhash.h>
++#include <linux/jiffies.h>
+ #include <linux/module.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+@@ -39,6 +40,9 @@
+ module_param(ppe_bind_rate, uint, 0444);
+ MODULE_PARM_DESC(ppe_bind_rate, "PPE akis baglama esigi (pkt/s, varsayilan 3)");
+ 
++/* Eslesmeyen FOE yuvasini yeniden tarama araligi (~500 ms) */
++#define EN75_PPE_CHECK_INTERVAL		max_t(int, 1, HZ / 2)
++
+ struct en75_flow_entry {
+ 	struct rhash_head node;
+ 	struct hlist_node bucket_node;
+@@ -208,6 +212,24 @@
+ 	entry->hw_hash = 0xffff;
+ }
+ 
++static inline u32 en75_ppe_pack_check(u16 gen, u16 ts)
++{
++	return ((u32)gen << 16) | ts;
++}
++
++static inline bool en75_ppe_check_cooled(struct en75_ppe *ppe,
++					 u16 ppe_entry, u16 gen)
++{
++	u32 stamp = READ_ONCE(ppe->foe_check[ppe_entry]);
++	s16 diff;
++
++	if ((u16)(stamp >> 16) != gen)
++		return false;
++
++	diff = (s16)((u16)jiffies - (u16)stamp);
++	return diff >= 0 && diff < EN75_PPE_CHECK_INTERVAL;
++}
++
+ /* QDMA RX yolundan (softirq) çağrılır */
+ void en75_ppe_check_skb(struct en75_ppe *ppe, struct sk_buff *skb,
+ 			u16 ppe_entry, u8 crsn)
+@@ -215,7 +237,8 @@
+ 	struct en75_foe_entry *hwe;
+ 	struct en75_foe_entry snap;
+ 	struct en75_flow_entry *entry;
+-	u16 bucket;
++	u32 pkt_type;
++	u16 bucket, gen;
+ 	bool matched = false;
+ 
+ 	if (likely(crsn != EN75_PPE_CRSN_HIT_UNBIND_RATE_REACH))
+@@ -226,15 +249,44 @@
+ 
+ 	ppe->stats.rx_unbind_rate++;
+ 
++	if (!READ_ONCE(ppe->active_flows)) {
++		ppe->stats.check_skip++;
++		return;
++	}
++
++	gen = READ_ONCE(ppe->flow_gen);
++	if (en75_ppe_check_cooled(ppe, ppe_entry, gen)) {
++		ppe->stats.check_skip++;
++		return;
++	}
++
+ 	spin_lock_bh(&ppe->lock);
+ 
++	if (!ppe->active_flows) {
++		ppe->stats.check_skip++;
++		goto unlock;
++	}
++
++	gen = ppe->flow_gen;
+ 	hwe = &ppe->foe_table[ppe_entry];
+ 	snap.ib1 = READ_ONCE(hwe->ib1);
+ 	if (FIELD_GET(EN75_FOE_IB1_STATE, snap.ib1) == EN75_FOE_STATE_BIND)
+ 		goto unlock;
+ 
+-	/* Yalnızca tuple kıyaslaması için başlık kısmını kopyala */
+-	memcpy(&snap.raw, &hwe->raw, 40);
++	/* Yalnızca desteklenen akış tipinin tuple baytlarını uncached DMA'dan oku */
++	pkt_type = FIELD_GET(EN75_FOE_IB1_PKT_TYPE, snap.ib1);
++	if (pkt_type == EN75_FOE_PKT_IPV4_HNAPT ||
++	    pkt_type == EN75_FOE_PKT_IPV4_HNAT) {
++		memcpy(&snap.ipv4.orig, &hwe->ipv4.orig, sizeof(snap.ipv4.orig));
++	} else if (pkt_type == EN75_FOE_PKT_IPV6_5T_ROUTE) {
++		memcpy(&snap.ipv6, &hwe->ipv6, offsetof(struct en75_foe_ipv6, resv));
++	} else {
++		WRITE_ONCE(ppe->foe_check[ppe_entry],
++			   en75_ppe_pack_check(gen, (u16)jiffies));
++		ppe->stats.bind_miss++;
++		goto unlock;
++	}
++
+ 	bucket = en75_foe_sw_bucket(&snap);
+ 
+ 	hlist_for_each_entry(entry, &ppe->sw_buckets[bucket], bucket_node) {
+@@ -249,8 +301,11 @@
+ 		break;
+ 	}
+ 
+-	if (!matched)
++	if (!matched) {
++		WRITE_ONCE(ppe->foe_check[ppe_entry],
++			   en75_ppe_pack_check(gen, (u16)jiffies));
+ 		ppe->stats.bind_miss++;
++	}
+ 
+ unlock:
+ 	spin_unlock_bh(&ppe->lock);
+@@ -614,6 +669,8 @@
+ 
+ 	spin_lock_bh(&ppe->lock);
+ 	hlist_add_head(&entry->bucket_node, &ppe->sw_buckets[entry->sw_bucket]);
++	WRITE_ONCE(ppe->active_flows, ppe->active_flows + 1);
++	WRITE_ONCE(ppe->flow_gen, ppe->flow_gen + 1);
+ 	ppe->stats.flow_add++;
+ 	spin_unlock_bh(&ppe->lock);
+ 
+@@ -635,6 +692,8 @@
+ 
+ 	spin_lock_bh(&ppe->lock);
+ 	hlist_del(&entry->bucket_node);
++	if (ppe->active_flows)
++		WRITE_ONCE(ppe->active_flows, ppe->active_flows - 1);
+ 	en75_ppe_clear_hw_locked(ppe, entry);
+ 	ppe->stats.flow_del++;
+ 	spin_unlock_bh(&ppe->lock);
+@@ -668,6 +727,7 @@
+ 			entry->lastused = lastused;
+ 		} else {
+ 			entry->hw_hash = 0xffff;
++			WRITE_ONCE(ppe->flow_gen, ppe->flow_gen + 1);
+ 		}
+ 	}
+ 	spin_unlock_bh(&ppe->lock);
+@@ -809,7 +869,9 @@
+ 	seq_printf(m, "wan_dp         : %u\n", ppe_wan_dp);
+ 	seq_printf(m, "foe_entries    : %u\n", EN75_PPE_ENTRIES);
+ 	seq_printf(m, "tb_used        : %u\n", ppe_r32(ppe, EN75_PPE_TB_USED) & 0x3fffU);
++	seq_printf(m, "active_flows   : %u\n", READ_ONCE(ppe->active_flows));
+ 	seq_printf(m, "rx_unbind_rate : %llu\n", ppe->stats.rx_unbind_rate);
++	seq_printf(m, "check_skip     : %llu\n", ppe->stats.check_skip);
+ 	seq_printf(m, "bind_ok        : %llu\n", ppe->stats.bind_ok);
+ 	seq_printf(m, "bind_miss      : %llu\n", ppe->stats.bind_miss);
+ 	seq_printf(m, "flow_add       : %llu\n", ppe->stats.flow_add);
+@@ -958,6 +1020,12 @@
+ 	spin_lock_init(&ppe->lock);
+ 	mutex_init(&ppe->tc_lock);
+ 
++	ppe->foe_check = devm_kcalloc(dev, EN75_PPE_ENTRIES,
++				      sizeof(*ppe->foe_check), GFP_KERNEL);
++	if (!ppe->foe_check)
++		return ERR_PTR(-ENOMEM);
++	ppe->flow_gen = 1;
++
+ 	for (i = 0; i < EN75_PPE_SW_BUCKETS; i++)
+ 		INIT_HLIST_HEAD(&ppe->sw_buckets[i]);
+ 

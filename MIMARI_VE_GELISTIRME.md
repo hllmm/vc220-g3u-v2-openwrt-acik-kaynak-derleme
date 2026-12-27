@@ -30,6 +30,8 @@ Adres aralıkları başlangıç dahil, bitiş hariçtir. Stok ikinci yuvanın 34
   - `01-econet-eth-vc220-throughput-fix.patch` – `04-econet-eth-perf-fix.patch`: QDMA ring kick, PTM GDM2 ve verim iyileştirmeleri.
   - `05-econet-eth-ppe-hwnat.patch`: EcoNet PPE donanımsal NAT / flow offload desteği.
   - `06-econet-eth-dsa.patch`: Dahili switch ile `econet-eth` DSA etiketleme/port uyumu.
+  - `07-econet-eth-ppe-check-ratelimit.patch`: Eşleşmeyen (Wi-Fi vb.) akışlar için kilitsiz hızlı yol, 500 ms yuva bazlı hız sınırlama (`foe_check`) ve en az uncached DMA okuması.
+  - `08-econet-eth-rx-hash-and-napi-defer.patch`: Çift VPE RPS için donanımsal PPE L4 akış özeti (`skb_set_hash`) ve isteğe bağlı `napi_complete_done` RX kesme erteleme parametreleri (`rx_defer_irqs`, `rx_defer_ns`).
 - **VDSL2 / PTM & LuCI İstatistikleri (`ecnt-dmt-612`, `econet-ptm`):**
   - `overlay/package/kernel/ecnt-dmt-612/`: `prepare_dmt_obj.sh` stok `tc3162_dmt.ko` ELF bölümlerini temizleyip Linux 6.18 soft-fp ve sembol yeniden eşlemeleri (`redefine_syms.txt`, `ecnt_dmt_wrapper.c`) ile `ecnt_dmt_612.ko` olarak bağlar.
   - `overlay/package/kernel/econet-ptm/`: `eth1` PTM ağ arayüzü (`econet_ptm.c`), DSL LED tetikleyicisi ve başlangıç betiği.
