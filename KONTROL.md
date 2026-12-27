@@ -1,8 +1,12 @@
 # VC220-G3u v2 için kontrol notları
 
-**Durum** — WSL2’de Ubuntu 26.04.1 ve dokuz paralel iş ile tam derleme tamamlandı. Bir VC220-G3u v2 üzerinde ilk derlemenin cihaz ağacı ve yardımcı programları doğrulandı. Ardından [çift VPE profilleri](deneysel/dual-vpe/README.md) önce fiber, sonra DSL sırasıyla Slot 1'de denendi. Her iki profilde de iki VPE, NAND, Ethernet ve PPPoE açılış sonrasında doğrulandı. VDSL senkronu ve Wi-Fi istemci performansı ölçülmedi. **Stok 230301 arayüzüne yüklemeyin.**
+**Durum** — WSL2’de Ubuntu 26.04.1 ve dokuz paralel iş ile tam derleme tamamlandı. Bir VC220-G3u v2 üzerinde ilk derlemenin cihaz ağacı ve yardımcı programları doğrulandı. Ardından [çift VPE profilleri](deneysel/dual-vpe/README.md) önce fiber, sonra DSL sırasıyla Slot 1'de denendi. Her iki profilde de iki VPE, NAND, Ethernet ve PPPoE açılış sonrasında doğrulandı. Fiber bağlantıda [5 GHz ölçümleri](deneysel/dual-vpe/README.md#5-ghz-ölçümleri) yapıldı. VDSL senkronu ve VDSL üzerinden PPPoE henüz sınanmadı. **Stok 230301 arayüzüne yüklemeyin.**
 
-## Yerel derleme sonucu
+## DSL açılış değişikliğinin doğrulanması
+
+Yeni servis ve otomatik yükleme değişikliği mevcut DSL destekli imajın yazılabilir katmanında denendi. Yeniden başlatma sonrası Ethernet WAN, PPPoE, iki VPE ve RPS doğrulandı. DMT kesmesi kayboldu. İki DSL modülü diskte kaldı. Yerel kabukta ve cihazda taklit sürücü yüklemeleriyle dokuz açılış senaryosu geçti.
+
+## Değişiklik öncesindeki yerel derleme sonucu
 
 - `cikti/openwrt-vc220-g3u-v2-sysupgrade.bin` dosyası 12.058.624 bayt. Bu derlemenin SHA-256 özeti `740a536385ba121db5462976047e9f94e148f7930528c134ba6ea9fd5576183f`. Yeni bir derlemede özet değişebilir. Kaynak ZIP dosyası derleme çıktılarını içermez.
 - OpenWrt `ba9f212b567ee1cda360ba1fdb98629862ec974b` kullanıldı. Yapılandırma sırasında bağımlılık döngüsü bildirilen 21 paketin hiçbiri imajda seçili değildi. Paket listesinde 180 kayıt var.

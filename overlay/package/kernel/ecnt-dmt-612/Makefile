@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=ecnt-dmt-612
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -13,7 +13,7 @@ define KernelPackage/ecnt-dmt-612
   DEPENDS:=@TARGET_econet_en751221
   TITLE:=EcoNet EN751221 DMT PHY (relinked for 6.18)
   FILES:=$(PKG_BUILD_DIR)/ecnt_dmt_612.ko
-  AUTOLOAD:=$(call AutoLoad,35,ecnt_dmt_612)
+  # Loaded by ecnt_dsl only for PTM. Module init starts the DMT IRQ.
 endef
 
 define KernelPackage/ecnt-dmt-612/description

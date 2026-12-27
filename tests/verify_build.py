@@ -120,6 +120,13 @@ with tempfile.TemporaryDirectory() as temp:
         leftovers = [p for p in files if any(s in p for s in forbidden)]
         assert not leftovers, leftovers
         assert b'ucidef_set_interface_wan "wan" "dhcp"' in extract('-cat','etc/board.d/02_network')
+    else:
+        service = ow/'package/kernel/econet-ptm/files/ecnt_dsl.init'
+        assert extract('-cat','etc/init.d/ecnt_dsl') == service.read_bytes()
+        for name in files:
+            if name.startswith(('etc/modules.d/', 'etc/modules-boot.d/')) and name.endswith(
+                    ('ecnt-dmt-612', 'econet-ptm')):
+                raise AssertionError('DSL driver autoload bypasses WAN selection: '+name)
     required.update('lib/modules/6.18.39/'+m+'.ko' for m in mods)
     print('Required files',len(required),'missing',sorted(required-files))
     assert not required-files and b'F50L1G41A\0' in k and b'F50L1G41LB\0' in k

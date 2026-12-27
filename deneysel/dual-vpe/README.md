@@ -6,9 +6,51 @@ Bu dizin isteğe bağlıdır. Ana derleme komutu burada bulunan yamaları uygula
 
 Bir VC220-G3u v2 üzerinde Slot 1'de önce `fiber`, ardından `dsl` profili denendi. İkisi de Linux 6.18.39 ile açıldı. Linux iki VPE'yi çevrimiçi gösterdi. Ethernet üzerinden PPPoE, DNS ve HTTPS erişimi doğrulandı. İki Wi-Fi erişim noktası etkinleşti. Stok yuvanın özeti değişmedi.
 
-DSL profilinde `ecnt_dmt_612` ve `econet_ptm` yüklendi. `ubus` üzerinden DSL istatistik arabirimi görüldü. Korunan WAN ayarları sayesinde fiber bağlantısı devam etti. DSL servisi Ethernet kullanımını algılayınca hat başlatmayı durdurdu. DSL kesmeleri devam etti.
+İlk DSL profilinde Ethernet kullanırken de `ecnt_dmt_612` ve `econet_ptm` yükleniyor, `kick 0` sonrasında DMT kesmeleri sürüyordu. Otomatik modül yükleme kayıtları kaldırılıp ağ ayarını denetleyen servis kurulduktan sonra aynı cihaz yeniden başlatıldı. Ethernet WAN ile PPPoE tekrar bağlandı, iki modül diskte kaldı ve `dmt20` kesmesi kayboldu. DSL istatistik arabirimi bu durumda `Down` bildiriyor. Bu değişiklik çalışan imajın yazılabilir katmanı üzerinde denendi.
 
-**Henüz ölçülmeyenler** arasında fiziksel VDSL senkronu, VDSL üzerinden PPPoE, Wi-Fi istemci performansı, uzun süreli kararlılık ve hız kazancı var.
+Fiziksel VDSL senkronu, VDSL üzerinden PPPoE, uzun süreli kararlılık ve tek VPE'ye kıyasla hız kazancı henüz sınanmadı.
+
+## RPS
+
+RPS, gelen ağ akışlarının işlenmesini iki VPE'ye dağıtabilir. Önce `cat /sys/devices/system/cpu/online` ile `0-1` çıktısını doğrulayın. Aşağıdaki isteğe bağlı örnek modem SSH kabuğunda çalışır. Bekleyen ağ değişikliği varsa önce onu inceleyin. Önceki `packet_steering` değerini geri dönüş için kaydedin.
+
+```sh
+uci -q get network.@globals[0].packet_steering || echo "tanımsız"
+if [ "$(cat /sys/devices/system/cpu/online)" = 0-1 ] && [ -z "$(uci changes network)" ]; then
+    uci set network.@globals[0].packet_steering=2 &&
+        uci commit network &&
+        /etc/init.d/packet_steering reload
+fi
+for dev in eth0 eth1 phy0-ap0 phy1-ap0; do
+    printf '%s ' "$dev"
+    cat "/sys/class/net/$dev/queues/rx-0/rps_cpus"
+done
+```
+
+Bu sürümde UCI değeri `2` her iki VPE'yi seçer ve fiziksel RX kuyruklarında maske `3` okunur. Ethernet testinde `/proc/net/softnet_stat` işlenen paket sayacındaki artışın %58'i CPU0, %42'si CPU1 üzerindeydi. Maske 1 ve 3 ile medyan indirme sırasıyla 86,58 ve 86,54 Mbps oldu. Bu oranlar CPU kullanımını veya PPE'den geçen tüm trafiği göstermez. [Linux RPS belgeleri](https://www.kernel.org/doc/html/latest/networking/scaling.html#rps)
+
+Geri almak için bekleyen ağ değişikliği yokken önceki değeri `uci set` ile geri yazın. Önceden tanımsızsa `uci delete network.@globals[0].packet_steering` kullanın. Ardından `uci commit network && /etc/init.d/packet_steering reload` çalıştırın.
+
+### 5 GHz ölçümleri
+
+DSL destekli aynı cihazda fiber PPPoE, RPS maskesi 3, 36. kanal ve 80 MHz kanal genişliği kullanıldı. Bilgisayar 5 GHz'e bağlı bir telefon üzerinden USB ile internete çıktı. Cloudflare üzerinden altı paralel HTTPS akışıyla üçer turda sekizer saniye ölçüldü.
+
+| İndirme sırasında | Önceki açılış servisi | DSL modülleri yüklenmeden |
+| --- | ---: | ---: |
+| Medyan indirme | 98,62 Mbps | 95,89 Mbps |
+| CPU0 ortalama yükü | %77,7 | %53,7 |
+| CPU1 ortalama yükü | %86,6 | %75,7 |
+| Yanıtsız internet pingi | 5/118 | 0/121 |
+
+İkinci ölçümde DMT kesmesi ortadan kalktı. İndirme hızı artmadı. Kısa test, arka plan trafiği ve akışların VPE'lere dağılımı nedeniyle CPU ve ping farkının ne kadarının bu değişiklikten geldiği belirsiz. Bu ölçüm kablosuz bağlantının azami hızını göstermez.
+
+## Wi-Fi ve donanım hızlandırma
+
+Bu derlemede MT7603E ve MT7663 için Wi-Fi ile Ethernet arasında WED üzerinden donanım aktarımı bulunmuyor. İncelenen mt76 sürümü `59676919`. `mt7915/mmio.c` ile `mt7996/mmio.c` içinde `mtk_wed_device_attach` çağrısı var. Cihazdaki `mt7603` ve `mt7615` sürücülerinde bu bağlantı yok. EcoNet Ethernet sürücüsünün 05 ve 06 numaralı yamaları uygulandıktan sonra PPE yönlendirme kodu VLAN ve DSA çözümlemesinin ardından yalnızca iki GDM portunu kabul ediyor. Bu sınırlama Wi-Fi adaptörünün kendi radyo ve şifreleme işlevlerinden bağımsız.
+
+`prefer_offload_fw` MT7663 istemci yazılımını seçer. WED'i açmaz. `overlay/package/kernel/mt76/patches/902-mt7663-default-no-offload-fw.patch` erişim noktasına bağlanma sorunu nedeniyle bu seçeneği kapalı tutar.
+
+[Çekirdek posta listesindeki EN751221 WED v1 çalışması](https://lkml.iu.edu/2609.1/05947.html) Wi-Fi gönderim yönünü hedefliyor. Bu örnekte WED sürücüsü PPE ve TC hızlandırması sunmuyor. VC220'deki iki radyo için doğrulanmış bir uygulama bulamadık. Çalışma bu derlemeye dahil edilmedi.
 
 ## Ne değişiyor?
 
@@ -29,7 +71,9 @@ Sabit OpenWrt sürümü `ba9f212` 22 Temmuz 2026 tarihli. Bu tarih derleme makin
 
 İki profil de LAN1–3'ü yerel ağa ayırır. Her iki profilde de önceki GCC 14.4.0 seçenekleri, Wi-Fi yamaları, PPE ve QDMA ayarları korunur. Profil değişikliği tek başına hız artışı kanıtı değildir.
 
-### Yerel dosya denetimi
+### Önceki imajların yerel dosya denetimi
+
+Aşağıdaki özetler DSL açılış değişikliğinden önceki imajlara aittir. Güncel kaynakların yeni imajını doğrulamak için derleme sırasında üretilen özeti ve `tests/verify_build.py` çıktısını kullanın.
 
 | Profil | Sysupgrade boyutu | Paket | UBI blokları (EOF hariç) | SHA-256 |
 | --- | ---: | ---: | ---: | --- |

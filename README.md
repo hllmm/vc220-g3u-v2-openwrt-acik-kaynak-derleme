@@ -2,7 +2,7 @@
 
 [İsteğe bağlı çift VPE denemesi ve ölçüm rehberi](deneysel/dual-vpe/README.md) — DSL destekli ve yalnızca Ethernet kullanan iki profil ayrı dizinde derlenir. Bu sayfadaki standart derleme çift VPE yamalarını uygulamaz.
 
-> **Deneysel sürüm.** Bir VC220-G3u v2 üzerinde iki çift VPE profili de açıldı ve Ethernet üzerinden PPPoE ile internete bağlandı. DSL profilinde DMT ve PTM sürücüleri yüklendi. Gerçek VDSL hattında senkron henüz sınanmadı. Stok TP-Link arayüzüne `sysupgrade.bin` yüklemeyin.
+> **Deneysel sürüm.** Bir VC220-G3u v2 üzerinde iki çift VPE profili de açıldı ve Ethernet üzerinden PPPoE ile internete bağlandı. Gerçek VDSL hattında senkron ve PPPoE henüz sınanmadı. Stok TP-Link arayüzüne `sysupgrade.bin` yüklemeyin.
 
 Bu çalışma [sarss58'in derleme projesine](https://github.com/sarss58/vc220-g3u-v2-openwrt-acik-kaynak-derleme/tree/8f40639a4dbdd282c7eaa065118d4bbe4b98785a) dayanır. Fiber ve VDSL arasında geçiş yapmak için **çift VPE DSL** profilini seçin. `fiber` profili DSL sürücülerini içermez.
 
@@ -15,6 +15,14 @@ Bu çalışma [sarss58'in derleme projesine](https://github.com/sarss58/vc220-g3
 Bu depo bir OpenWrt ağacına uygulanacak sürücüleri, yamaları ve derleme ayarlarını içerir. Hedef donanım `VC220-G3u v2 00000001` ve EcoNet EN751221. Stok yazılımın `230301` olması tek başına NAND modelini doğrulamaz.
 
 [Kurulum öncesi kontroller ve test kapsamı](KONTROL.md) · [Bölüm haritası](MIMARI_VE_GELISTIRME.md) · [Ayrı kurulum projesi](https://github.com/sarss58/vc220-g3u-v2-openwrt-kolay-kurulum/tree/36cc7cf5a04fba877c46dd5e56ef745aa1bc41b2)
+
+## Fiber ve VDSL kullanımında son değişiklikler
+
+- **DSL destekli profil** artık DMT ve PTM sürücülerini yalnızca otomatik başlayan bir arayüz `eth1` veya bir `eth1` VLAN'ı kullanıyorsa yükler. Fiberde yeniden başlatma sonrası `dmt20` kesmesi kayboldu. Profil değiştirmeden [WAN seçimi](#wan-seçimi) ile VDSL'ye dönülebilir.
+- **Çift VPE** üzerinde OpenWrt'nin paket yönlendirme ayarıyla iki iş parçacığı da paket işledi. [RPS ayarı ve ölçümler](deneysel/dual-vpe/README.md#rps) isteğe bağlıdır. Derleme kullanıcının RPS ayarını değiştirmez.
+- **5 GHz Wi-Fi** üzerinden kısa testte medyan indirme 95,89 Mbps oldu. Bu sürümde Ethernet PPE hızlandırması var. MT7603E ve MT7663 için [Wi-Fi WED desteği](deneysel/dual-vpe/README.md#wi-fi-ve-donanım-hızlandırma) etkin değil.
+
+LAN1–3 en fazla 100 Mbps destekler. Tek gigabit port 4/WAN'dır. Fiberde ONT bu porta bağlandığında kablolu bir LAN istemcisinin hızı 100 Mbps ile sınırlı kalır. [Türk Telekom donanım özellikleri](https://www.turktelekom.com.tr/tt-destek/Documents/TP-Link_VC220-G3u_QSG_Web.pdf#page=9)
 
 ## Donanım ve İmaj Özellikleri
 
@@ -98,5 +106,14 @@ vc220-wan ethernet pppoe 35       # Ethernet, VLAN 35
 Komuttan sonra LuCI'de WAN cihazını, varsa PPPoE bilgilerini ve WAN güvenlik duvarı bölgesini kontrol edin. Yeniden başlatın. ONT kablosunu ancak 4/WAN portunun `br-lan` dışında olduğunu doğruladıktan sonra takın. Önceki bir kurulumdan korunan ayarlar otomatik sıfırlanmaz. Mevcut yönlendiricinin arkasında erişim noktası kurulumu ayrı bir ağ düzenidir.
 
 ## DSL bileşeni
+
+DSL destekli imajda `ecnt_dsl` servisi açılışta ağ yapılandırmasını okur. Otomatik başlatılan bir arayüz `eth1` veya `eth1.35` gibi bir PTM aygıtını kullanıyorsa önce DMT, sonra PTM yüklenir. Yalnızca Ethernet WAN kullanıldığında iki sürücü diskte kalır ve DMT kesmesi oluşmaz. Mod değişikliğinden sonra cihazı yeniden başlatın. Çalışan DMT sürücüsünü zorla kaldırmayın.
+
+Linux üzerinde proje kökünden açılış testi için aşağıdaki komutu çalıştırın. `OWRT_DIR` hazırlanmış OpenWrt ağacını göstermelidir. Dokuz senaryoda sürücü yükleme komutları taklit edilir. Gerçek hat senkronu için VDSL bağlantısı gerekir.
+
+```sh
+bash tests/test_dsl_boot.sh overlay/package/kernel/econet-ptm/files/ecnt_dsl.init \
+  "$OWRT_DIR/package/base-files/files/lib/functions.sh"
+```
 
 `tc3162_dmt.ko` kapalı kaynaklı bir stok modülüdür. Hazırlık betiği repodaki modülün SHA-256 değerini denetler. Bu kontrol modülün güvenliğini kanıtlamaz. Başka bir stok sürümden alınan modülde semboller ve ikili kalıplar farklı olabilir. İncelenmemiş modül değişimlerinde hazırlık durur.

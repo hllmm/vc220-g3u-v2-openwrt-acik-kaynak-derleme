@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=econet-ptm
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -13,7 +13,7 @@ define KernelPackage/econet-ptm
   DEPENDS:=@TARGET_econet_en751221 +kmod-ecnt-dmt-612 +kmod-econet-eth
   TITLE:=EcoNet EN751221 VDSL2 PTM Driver (Open-Source 6.18)
   FILES:=$(PKG_BUILD_DIR)/econet_ptm.ko
-  AUTOLOAD:=$(call AutoLoad,36,econet_ptm)
+  # ecnt_dsl loads PTM after DMT when an active interface uses eth1.
 endef
 
 define KernelPackage/econet-ptm/description
