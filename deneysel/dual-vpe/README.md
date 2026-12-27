@@ -73,6 +73,15 @@ Sabit OpenWrt sürümü `ba9f212` 22 Temmuz 2026 tarihli. Bu tarih derleme makin
 
 İki profil de LAN1–3'ü yerel ağa ayırır. Her iki profilde de önceki GCC 14.4.0 seçenekleri, Wi-Fi yamaları, PPE ve QDMA ayarları korunur. Profil değişikliği tek başına hız artışı kanıtı değildir.
 
+### v0.1.0-rc.2 imaj denetimi
+
+| Profil | Sysupgrade boyutu | Paket | UBI blokları (EOF hariç) | SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| dsl | 12.058.624 bayt | 180 | 54 | `44333e1fe780ed0fa02498586bc22ec21ac529b7ce192ef8464ac1652a3058ee` |
+| fiber | 11.141.120 bayt | 176 | 47 | `a0f75790c5c80eeced11c13c9b7cba7729d8e942b8517a573a80b4762fb3385d` |
+
+Bu sürüm `07-econet-eth-ppe-check-ratelimit.patch` (kilitsiz hızlı yol, 500 ms `foe_check` hız sınırlama, minimal uncached DMA okuması) ve `08-econet-eth-rx-hash-and-napi-defer.patch` (donanımsal PPE L4 `skb_set_hash`, isteğe bağlı `napi_complete_done` parametreleri) yamalarını içerir. İki imajın da SquashFS katmanında aynı `econet-eth.ko` (`eb6cfe68...`) doğrulandı. `dsl` imajı fiziksel bir VC220-G3u v2 üzerinde `sysupgrade` ile yüklenip doğrulandı (5 GHz 100 Mbps tam yükte CPU0 `%48,3 → %40,3`, `bind_miss` `%99,6` atlandı); `fiber` imajı çevrimdışı doğrulamadan geçti.
+
 ### v0.1.0-rc.1 imaj denetimi
 
 | Profil | Sysupgrade boyutu | Paket | UBI blokları (EOF hariç) | SHA-256 |

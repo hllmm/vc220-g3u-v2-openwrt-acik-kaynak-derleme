@@ -8,7 +8,7 @@ Bu çalışma [sarss58'in derleme projesine](https://github.com/sarss58/vc220-g3
 
 ## Hazır imaj seçimi
 
-[v0.1.0-rc.1 deneysel sürümünü indir](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/tag/v0.1.0-rc.1) · [SHA-256 değerleri](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/download/v0.1.0-rc.1/SHA256SUMS)
+[v0.1.0-rc.2 deneysel sürümünü indir](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/tag/v0.1.0-rc.2) · [SHA-256 değerleri](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/download/v0.1.0-rc.2/SHA256SUMS)
 
 | Kullanım | İmaj dosyasının sonu | Temiz kurulumdaki WAN |
 | --- | --- | --- |
@@ -17,7 +17,7 @@ Bu çalışma [sarss58'in derleme projesine](https://github.com/sarss58/vc220-g3
 
 **Sadece uyumlu OpenWrt kurulu VC220-G3u v2 için.** [Ön kontrolleri](KONTROL.md) tamamlayın. İndirdiğiniz dosyayı `SHA256SUMS` ile karşılaştırın. İmaj kontrolünü zorla geçmeyin. Önceki ayarlar korunuyorsa tablodaki WAN varsayılanları uygulanmayabilir. Fiberde PPPoE veya VLAN gerekiyorsa [WAN seçimini](#wan-seçimi) sağlayıcınıza göre yapın. Temiz kurulumda yönetici parolasını belirleyin.
 
-Bu sürümün imajları derleme ve içerik testlerinden geçti. Önceki imajlarda cihaz testi yapıldı. Bu iki yeni dosya cihaza yüklenmedi.
+Bu sürümde `dsl` imajı bir VC220-G3u v2 üzerinde `sysupgrade` ile yüklenip doğrulandı (çift VPE, Ethernet PPPoE, PPE `check_skip` ve 5 GHz Wi-Fi). `fiber` imajı derleme ve içerik testlerinden geçti, fiziksel cihaza henüz yüklenmedi.
 
 ## Kaynaktan derleme
 
@@ -35,7 +35,7 @@ Bu depo bir OpenWrt ağacına uygulanacak sürücüleri, yamaları ve derleme ay
 
 - **DSL destekli profil** artık DMT ve PTM sürücülerini yalnızca otomatik başlayan bir arayüz `eth1` veya bir `eth1` VLAN'ı kullanıyorsa yükler. Fiberde yeniden başlatma sonrası `dmt20` kesmesi kayboldu. Profil değiştirmeden [WAN seçimi](#wan-seçimi) ile VDSL'ye dönülebilir.
 - **Çift VPE** üzerinde iki iş parçacığı da çevrimiçiyse ve kayıtlı bir tercih yoksa ilk açılışta `packet_steering=2` uygulanır. Açıkça kaydedilmiş değerler, kapalı ayarı dahil, korunur. [RPS ayarı ve ölçümler](deneysel/dual-vpe/README.md#rps)
-- **5 GHz Wi-Fi** üzerinden kısa testte medyan indirme 95,89 Mbps oldu. Bu sürümde Ethernet PPE hızlandırması var. MT7603E ve MT7663 için [Wi-Fi WED desteği](deneysel/dual-vpe/README.md#wi-fi-ve-donanım-hızlandırma) etkin değil.
+- **5 GHz Wi-Fi & PPE iyileştirmesi (`07` + `08`):** Wi-Fi gibi PPE'ye bağlanamayan akışlarda `en75_ppe_check_skb` çağrıları 500 ms yuva hız sınırlaması ve kilitsiz hızlı yolla ~%99,6 oranında atlanır; QDMA RX'te donanımsal PPE L4 özeti (`skb_set_hash`) çift VPE RPS'ye aktarılır. 100 Mbps fiberde 5 GHz tam indirmede (`99,87 Mbps`) CPU0 yükü `%48,3 → %40,3`, toplam ortalama CPU `%62,0 → %58,1` oldu. MT7603E ve MT7663 için [Wi-Fi WED desteği](deneysel/dual-vpe/README.md#wi-fi-ve-donanım-hızlandırma) hâlâ etkin değil.
 
 LAN1–3 en fazla 100 Mbps destekler. Tek gigabit port 4/WAN'dır. Fiberde ONT bu porta bağlandığında kablolu bir LAN istemcisinin hızı 100 Mbps ile sınırlı kalır. [Türk Telekom donanım özellikleri](https://www.turktelekom.com.tr/tt-destek/Documents/TP-Link_VC220-G3u_QSG_Web.pdf#page=9)
 
