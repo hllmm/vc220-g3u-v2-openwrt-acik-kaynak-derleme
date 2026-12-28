@@ -2,7 +2,7 @@ VC220 experimental DSL: balance nested irqsave/restore on the same VPE.
 
 --- a/package/kernel/ecnt-dmt-612/ecnt_dmt_wrapper.c
 +++ b/package/kernel/ecnt-dmt-612/ecnt_dmt_wrapper.c
-@@ -117,7 +117,7 @@
+@@ -122,7 +122,7 @@
  struct ecnt_lock_slot {
  	void *key;
  	spinlock_t lock;
@@ -11,7 +11,7 @@ VC220 experimental DSL: balance nested irqsave/restore on the same VPE.
  	int owner_cpu;
  };
  
-@@ -131,7 +131,7 @@
+@@ -136,7 +136,7 @@
  
  	for (i = 0; i < ECNT_LOCK_SLOTS; i++) {
  		ecnt_dmt_locks[i].key = NULL;
@@ -20,7 +20,7 @@ VC220 experimental DSL: balance nested irqsave/restore on the same VPE.
  		ecnt_dmt_locks[i].owner_cpu = -1;
  		spin_lock_init(&ecnt_dmt_locks[i].lock);
  	}
-@@ -173,18 +173,22 @@
+@@ -178,18 +178,22 @@
  {
  	struct ecnt_lock_slot *slot = ecnt_get_lock_slot(legacy_lock);
  	unsigned long flags;
@@ -51,7 +51,7 @@ VC220 experimental DSL: balance nested irqsave/restore on the same VPE.
  	return flags;
  }
  EXPORT_SYMBOL(ecnt_shim_spin_lock_irqsave);
-@@ -193,7 +197,13 @@
+@@ -198,7 +202,13 @@
  {
  	struct ecnt_lock_slot *slot = ecnt_get_lock_slot(legacy_lock);
  

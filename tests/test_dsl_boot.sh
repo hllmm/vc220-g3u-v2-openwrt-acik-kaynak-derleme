@@ -4,15 +4,16 @@ set -e
 service=${1:-overlay/package/kernel/econet-ptm/files/ecnt_dsl.init}
 lib=${2:-/lib/functions.sh}
 work=$(mktemp -d)
-trap 'rm -f "$work/init" "$work/cmd" "$work/calls"; rmdir "$work"' EXIT
-sed -e "s|/proc/ecnt_dsl/cmd|$work/cmd|g" -e "s|/sys/module/|$work/|g" \
+trap 'rm -f "$work/init" "$work/cmd" "$work/calls" "$work/ip"; rmdir "$work"' EXIT
+sed -e "s|> /proc/ecnt_dsl/cmd|>> $work/cmd|g" \
+    -e "s|/proc/ecnt_dsl/cmd|$work/cmd|g" -e "s|/sys/module/|$work/|g" \
     -e "s|/proc/ecnt_ptm/reset|$work/reset|g" "$service" > "$work/init"
 IPKG_INSTROOT="$work"
 . "$lib"
 . "$work/init"
 config_load() { return 0; }
 logger() { :; }
-ip() { :; }
+ip() { echo "$*" >> "$work/ip"; }
 insmod() {
 	local name=${1##*/}
 	echo "$name" >> "$work/calls"
@@ -20,7 +21,7 @@ insmod() {
 	: > "$work/cmd"
 }
 run_case() {
-	local dev="$1" auto="$2" expected="$3" key="${4:-device}"
+	local dev="$1" auto="$2" expected="$3" key="${4:-device}" extra="${5:-}" snr="${6:-}" want_q9="${7:-32767}"
 	CONFIG_SECTIONS=
 	config interface wan
 	option "$key" "$dev"
@@ -29,12 +30,17 @@ run_case() {
 	option name eth1
 	config interface wan6
 	option device '@wan'
-	if [ -n "$5" ]; then
+	if [ -n "$extra" ]; then
 		config interface extra
-		option device "$5"
+		option device "$extra"
+	fi
+	if [ -n "$snr" ]; then
+		config dsl dsl
+		option snr_target "$snr"
 	fi
 	rm -f "$work/cmd"
 	: > "$work/calls"
+	: > "$work/ip"
 	reject=
 	case "$expected" in
 		off)
@@ -43,13 +49,13 @@ run_case() {
 		on)
 			start
 			[ "$(cat "$work/calls")" = "$(printf 'ecnt_dmt_612.ko\neconet_ptm.ko')" ]
-			[ "$(cat "$work/cmd")" = multimode ] ;;
+			[ "$(cat "$work/cmd")" = "$(printf 'vdsl2 set target_snrm %s\nkick 160\nmultimode' "$want_q9")" ] ;;
 		fail)
 			reject=ecnt_dmt_612.ko
 			if start; then exit 1; fi
 			[ "$(cat "$work/calls")" = ecnt_dmt_612.ko ] ;;
 	esac
-	echo "OK $dev $auto $expected $key $5"
+	echo "OK $dev $auto $expected $key $extra snr=${snr:-default} q9=$want_q9"
 }
 run_case wan.35 1 off
 run_case wan 1 off
@@ -60,3 +66,9 @@ run_case eth1 1 on
 run_case eth1.35 1 on ifname
 run_case wan.35 1 on device eth1.100
 run_case eth1.35 1 fail
+run_case eth1.35 1 on device "" 6 3072
+run_case eth1.35 1 on device "" 2 1024
+run_case eth1.35 1 on device "" 30 15360
+run_case eth1.35 1 on device "" 1 32767
+run_case eth1.35 1 on device "" 31 32767
+run_case eth1.35 1 on device "" abc 32767

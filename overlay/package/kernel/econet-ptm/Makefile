@@ -35,6 +35,14 @@ define KernelPackage/econet-ptm/install
 	$(INSTALL_BIN) ./files/ecnt_dsl.init $(1)/etc/init.d/ecnt_dsl
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface
 	$(INSTALL_BIN) ./files/99-vc220-wan-led $(1)/etc/hotplug.d/iface/99-vc220-wan-led
+	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d $(1)/usr/share/rpcd/acl.d \
+		$(1)/www/luci-static/resources/view/status/dsl
+	$(INSTALL_DATA) ./files/luci/menu-luci-app-econet-dsl.json \
+		$(1)/usr/share/luci/menu.d/luci-app-econet-dsl.json
+	$(INSTALL_DATA) ./files/luci/acl-luci-app-econet-dsl.json \
+		$(1)/usr/share/rpcd/acl.d/luci-app-econet-dsl.json
+	$(INSTALL_DATA) ./files/luci/snr.js \
+		$(1)/www/luci-static/resources/view/status/dsl/snr.js
 endef
 
 $(eval $(call KernelPackage,econet-ptm))

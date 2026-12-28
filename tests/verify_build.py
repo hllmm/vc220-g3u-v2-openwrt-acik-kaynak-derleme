@@ -116,11 +116,17 @@ with tempfile.TemporaryDirectory() as temp:
         required.remove('etc/rc.d/S18ecnt_dsl')
         mods = [m for m in mods if m not in ('ecnt_dmt_612','econet_ptm')]
         forbidden = ('ecnt_dsl','ecnt_dmt_612.ko','econet_ptm.ko','luci-mod-dsl',
+                     'luci-app-econet-dsl','view/status/dsl/snr.js',
                      '97-vc220-dsl-board','/rpcd/ucode/dsl.uc','kmod-ecnt-dmt','kmod-econet-ptm')
         leftovers = [p for p in files if any(s in p for s in forbidden)]
         assert not leftovers, leftovers
         assert b'ucidef_set_interface_wan "wan" "dhcp"' in extract('-cat','etc/board.d/02_network')
     else:
+        required.update((
+            'usr/share/luci/menu.d/luci-app-econet-dsl.json',
+            'usr/share/rpcd/acl.d/luci-app-econet-dsl.json',
+            'www/luci-static/resources/view/status/dsl/snr.js',
+        ))
         service = ow/'package/kernel/econet-ptm/files/ecnt_dsl.init'
         assert extract('-cat','etc/init.d/ecnt_dsl') == service.read_bytes()
         for name in files:
@@ -135,6 +141,26 @@ with tempfile.TemporaryDirectory() as temp:
     for p in ('sbin/vc220-wan','lib/upgrade/platform.sh','etc/board.d/02_network',defaults):
         assert extract('-cat',p)==(ow/'target/linux/econet/base-files'/p).read_bytes(),p
     assert b'network.@globals[0].packet_steering=2' in extract('-cat',defaults)
+    whnat = (ow/'package/kernel/econet-eth/patches/09-econet-eth-whnat.patch').is_file()
+    eth_module = 'lib/modules/6.18.39/econet-eth.ko'
+    if whnat:
+        ethernet = extract('-cat', eth_module)
+        # On this MIPS target a side effect inside net_xmit_eval() generated
+        # two separate calls with the same skb. Check what was actually packed.
+        ko_path = Path(temp) / 'econet-eth.ko'
+        ko_path.write_bytes(ethernet)
+        reloc = sp.check_output(['readelf', '-Wr', ko_path], text=True)
+        calls = re.findall(r'\bR_MIPS_26\s+\w+\s+__dev_queue_xmit\b', reloc)
+        assert len(calls) == 1, f'expected one Wi-Fi TX call site, got {len(calls)}'
+        print('MIPS econet-eth.ko: single Wi-Fi TX call site OK')
+        for marker in (b'whnat_down ', b'whnat_handed ', b'whnat_completed:',
+                       b'whnat=up', b'whnat=down', b'parmtype=whnat_qdma:bool',
+                       b'check_skip '):
+            assert marker in ethernet, marker
+        autoload = extract('-cat', 'etc/modules.d/90-econet-eth').strip()
+        assert autoload == b'econet-eth ppe_enable=1', autoload
+        assert b'whnat' not in extract('-cat', 'etc/uci-defaults/99-vc220-ppe-fw4')
+        print('WHNAT counters, FOE direction labels and opt-in module defaults OK')
     for p in ['sbin/vc220-check']+['lib/modules/6.18.39/'+m+'.ko' for m in mods]:
         b=extract('-cat',p)
         assert b[:6]==b'\x7fELF\x01\x02' and b[18:20]==b'\x00\x08',p
@@ -147,6 +173,8 @@ with tempfile.TemporaryDirectory() as temp:
         assert b'en751221_init_secondary' in ram_kernel and b'econet_cpu_dispatch1' in ram_kernel
         ram = cpio_files(ram_kernel)
         assert 'init' in ram
+        if whnat:
+            assert ram[eth_module] == ethernet, 'WHNAT module differs in RAM image'
         for name in ('sbin/vc220-check','sbin/vc220-wan','etc/board.d/02_network',defaults):
             assert ram[name] == extract('-cat',name), name
         for mod in ('econet-eth','mt7603e','mt7615e','ecnt_dmt_612','econet_ptm'):

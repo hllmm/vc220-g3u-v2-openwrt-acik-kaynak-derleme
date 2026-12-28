@@ -113,6 +113,15 @@ do
     chmod +x "$f"
 done
 
+# rpcd ucode eklentisi world-writable (0777) olursa yuklenmez; 0644 + LF garantiye al
+for f in \
+    "$OWRT_DIR/target/linux/econet/base-files/usr/share/rpcd/ucode/dsl.uc"
+do
+    [ -f "$f" ] || die "Gerekli dosya bulunamadı: $f"
+    sed -i 's/\r$//' "$f"
+    chmod 644 "$f"
+done
+
 # 5. Temiz yapılandırmayı uygula ve bağımlılıkları çöz
 echo "[5/5] Hedef yapılandırması (defconfig) uygulanıyor..."
 if [ "$keep_config" -eq 0 ]; then

@@ -23,6 +23,15 @@ dsl_wan_enabled() {
 	[ "$need_ptm" = 1 ]
 }
 
+read_dsl_snr() {
+	local val off
+	config_get val "$1" snr_target
+	[ -n "$val" ] && snr_target="$val"
+	config_get off "$1" ds_snr_offset
+	[ -n "$off" ] && snr_off="$off"
+	return 0
+}
+
 load_dsl_module() {
 	[ -d "/sys/module/$1" ] && return 0
 	insmod "/lib/modules/$(uname -r)/$1.ko" && return 0
@@ -31,6 +40,8 @@ load_dsl_module() {
 }
 
 start() {
+	local snr_target="" snr_off="" snr_q9=32767
+
 	if ! dsl_wan_enabled; then
 		if [ -w /proc/ecnt_dsl/cmd ]; then
 			echo "kick 0" > /proc/ecnt_dsl/cmd
@@ -41,13 +52,37 @@ start() {
 		return 0
 	fi
 
+	config_foreach read_dsl_snr dsl
+	if [ -n "$snr_target" ]; then
+		case "$snr_target" in
+			''|*[!0-9]*)
+				logger -t ecnt_dsl "Gecersiz network.dsl.snr_target='$snr_target' (2-30 tam sayi dB olmali), varsayilan (DSLAM) secildi"
+				snr_target=""
+				;;
+			*)
+				if [ "$snr_target" -ge 2 ] && [ "$snr_target" -le 30 ]; then
+					snr_q9=$((snr_target * 512))
+				else
+					logger -t ecnt_dsl "Aralik disi network.dsl.snr_target='$snr_target' (2-30 dB olmali), varsayilan (DSLAM) secildi"
+					snr_target=""
+				fi
+				;;
+		esac
+	elif [ -n "$snr_off" ] && [ "$snr_off" != "0" ]; then
+		logger -t ecnt_dsl "Not: network.dsl.ds_snr_offset='$snr_off' goreli ofsettir; mutlak hedef icin network.dsl.snr_target (2-30 dB) kullanin"
+	fi
+
 	[ -d /sys/class/net/eth1 ] && ip link set eth1 down 2>/dev/null
 	load_dsl_module ecnt_dmt_612 || return 1
 	load_dsl_module econet_ptm || return 1
 	[ -w /proc/ecnt_dsl/cmd ] || return 1
+	# 32767 (0x7fff) tc3162_dmt.ko varsayilan DSLAM sentinel degeridir.
+	echo "vdsl2 set target_snrm $snr_q9" > /proc/ecnt_dsl/cmd || return 1
 	echo "kick 160" > /proc/ecnt_dsl/cmd || return 1
 	echo "multimode" > /proc/ecnt_dsl/cmd || return 1
-	logger -t ecnt_dsl "DMT PHY baslatildi (kick=160, multimode)"
+	# Runtime restart sonrasinda netifd yeniden baslamadigi icin eth1'i yukari al
+	[ -d /sys/class/net/eth1 ] && ip link set eth1 up 2>/dev/null
+	logger -t ecnt_dsl "DMT PHY baslatildi (kick=160, multimode, snr_target=${snr_target:-default}, snr_q9=$snr_q9)"
 }
 
 stop() {
