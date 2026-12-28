@@ -2,7 +2,7 @@
 
 [İsteğe bağlı çift VPE denemesi ve ölçüm rehberi](deneysel/dual-vpe/README.md) — DSL destekli ve yalnızca Ethernet kullanan iki profil ayrı dizinde derlenir. Bu sayfadaki standart derleme çift VPE yamalarını uygulamaz.
 
-[Deneysel WHNAT ve 5 GHz test rehberi](deneysel/dual-vpe/WHNAT.md) — `09` yaması bir Wi-Fi arayüzü için varsayılanı kapalı CPU–PPE aktarımı ekler. Önceki `v0.1.0-rc.2` imajlarında bulunmaz. İlk denemedeki `net_xmit_eval` çift gönderim kaynaklı reset düzeltildi; 5 GHz (~101 Mbit/s, 60 sn) ve 2,4 GHz indirme testleri VC220 üzerinde doğrulandı. 15 dk uzun test ve gönderme (`whnat_qdma=1`) henüz sınanmadı.
+[Deneysel WHNAT ve 5 GHz test rehberi](deneysel/dual-vpe/WHNAT.md) — `09` yaması bir Wi-Fi arayüzü için varsayılanı kapalı CPU–PPE aktarımı ekler (`v0.1.0-rc.3` ile eklendi). İlk denemedeki `net_xmit_eval` çift gönderim kaynaklı reset düzeltildi; 5 GHz (~101 Mbit/s, 60 sn) ve 2,4 GHz indirme testleri VC220 üzerinde doğrulandı. 15 dk uzun test ve gönderme (`whnat_qdma=1`) henüz sınanmadı.
 
 > **Deneysel sürüm.** Bir VC220-G3u v2 üzerinde iki çift VPE profili de açıldı ve Ethernet üzerinden PPPoE ile internete bağlandı. Gerçek VDSL hattında senkron ve PPPoE henüz sınanmadı. Stok TP-Link arayüzüne `sysupgrade.bin` yüklemeyin.
 
@@ -10,7 +10,7 @@ Bu çalışma [sarss58'in derleme projesine](https://github.com/sarss58/vc220-g3
 
 ## Hazır imaj seçimi
 
-[v0.1.0-rc.2 deneysel sürümünü indir](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/tag/v0.1.0-rc.2) · [SHA-256 değerleri](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/download/v0.1.0-rc.2/SHA256SUMS)
+[v0.1.0-rc.3 deneysel sürümünü indir](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/tag/v0.1.0-rc.3) · [SHA-256 değerleri](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/download/v0.1.0-rc.3/SHA256SUMS)
 
 | Kullanım | İmaj dosyasının sonu | Temiz kurulumdaki WAN |
 | --- | --- | --- |
@@ -19,7 +19,7 @@ Bu çalışma [sarss58'in derleme projesine](https://github.com/sarss58/vc220-g3
 
 **Sadece uyumlu OpenWrt kurulu VC220-G3u v2 için.** [Ön kontrolleri](KONTROL.md) tamamlayın. İndirdiğiniz dosyayı `SHA256SUMS` ile karşılaştırın. İmaj kontrolünü zorla geçmeyin. Önceki ayarlar korunuyorsa tablodaki WAN varsayılanları uygulanmayabilir. Fiberde PPPoE veya VLAN gerekiyorsa [WAN seçimini](#wan-seçimi) sağlayıcınıza göre yapın. Temiz kurulumda yönetici parolasını belirleyin.
 
-Bu sürümde `dsl` imajı bir VC220-G3u v2 üzerinde `sysupgrade` ile yüklenip doğrulandı (çift VPE, Ethernet PPPoE, PPE `check_skip` ve 5 GHz Wi-Fi). `fiber` imajı derleme ve içerik testlerinden geçti, fiziksel cihaza henüz yüklenmedi.
+Bu sürümde `dsl` imajı bir VC220-G3u v2 üzerinde `sysupgrade` ile yüklenip doğrulandı (çift VPE, Ethernet PPPoE, WHNAT indirme, `gpio0 0` reset pini, `mt7603` `904`/`905` ve `ubus call dsl metrics`). `fiber` imajı derleme ve içerik testlerinden geçti, fiziksel cihaza henüz yüklenmedi.
 
 ## Kaynaktan derleme
 
