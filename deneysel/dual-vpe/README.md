@@ -48,6 +48,8 @@ DSL destekli aynı cihazda fiber PPPoE, RPS maskesi 3, 36. kanal ve 80 MHz kanal
 
 ## Wi-Fi ve donanım hızlandırma
 
+[`09` ile deneysel WHNAT](WHNAT.md) seçili bir erişim noktasının yönlendirilen IPv4 akışlarında CPU ile PPE arasında paket aktarımı sağlar (varsayılanı kapalıdır). WED gerektirmez. İlk denemedeki `net_xmit_eval` çift gönderim kaynaklı reset düzeltildi; 5 GHz (~101 Mbit/s, 60 sn) ve 2,4 GHz indirme yolu VC220'de doğrulandı. Aşağıdaki iki GDM sınırı WHNAT kapalıyken geçerlidir. Önceki ölçümler WHNAT performansını göstermiyor.
+
 Bu derlemede MT7603E ve MT7663 için Wi-Fi ile Ethernet arasında WED üzerinden donanım aktarımı bulunmuyor. İncelenen mt76 sürümü `59676919`. `mt7915/mmio.c` ile `mt7996/mmio.c` içinde `mtk_wed_device_attach` çağrısı var. Cihazdaki `mt7603` ve `mt7615` sürücülerinde bu bağlantı yok. EcoNet Ethernet sürücüsünün 05 ve 06 numaralı yamaları uygulandıktan sonra PPE yönlendirme kodu VLAN ve DSA çözümlemesinin ardından yalnızca iki GDM portunu kabul ediyor. Bu sınırlama Wi-Fi adaptörünün kendi radyo ve şifreleme işlevlerinden bağımsız.
 
 `prefer_offload_fw` MT7663 istemci yazılımını seçer. WED'i açmaz. `overlay/package/kernel/mt76/patches/902-mt7663-default-no-offload-fw.patch` erişim noktasına bağlanma sorunu nedeniyle bu seçeneği kapalı tutar.

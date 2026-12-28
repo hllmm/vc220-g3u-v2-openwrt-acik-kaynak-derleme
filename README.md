@@ -2,6 +2,8 @@
 
 [İsteğe bağlı çift VPE denemesi ve ölçüm rehberi](deneysel/dual-vpe/README.md) — DSL destekli ve yalnızca Ethernet kullanan iki profil ayrı dizinde derlenir. Bu sayfadaki standart derleme çift VPE yamalarını uygulamaz.
 
+[Deneysel WHNAT ve 5 GHz test rehberi](deneysel/dual-vpe/WHNAT.md) — `09` yaması bir Wi-Fi arayüzü için varsayılanı kapalı CPU–PPE aktarımı ekler. Önceki `v0.1.0-rc.2` imajlarında bulunmaz. İlk denemedeki `net_xmit_eval` çift gönderim kaynaklı reset düzeltildi; 5 GHz (~101 Mbit/s, 60 sn) ve 2,4 GHz indirme testleri VC220 üzerinde doğrulandı. 15 dk uzun test ve gönderme (`whnat_qdma=1`) henüz sınanmadı.
+
 > **Deneysel sürüm.** Bir VC220-G3u v2 üzerinde iki çift VPE profili de açıldı ve Ethernet üzerinden PPPoE ile internete bağlandı. Gerçek VDSL hattında senkron ve PPPoE henüz sınanmadı. Stok TP-Link arayüzüne `sysupgrade.bin` yüklemeyin.
 
 Bu çalışma [sarss58'in derleme projesine](https://github.com/sarss58/vc220-g3u-v2-openwrt-acik-kaynak-derleme/tree/8f40639a4dbdd282c7eaa065118d4bbe4b98785a) dayanır. Fiber ve VDSL arasında geçiş yapmak için **çift VPE DSL** profilini seçin. `fiber` profili DSL sürücülerini içermez.
