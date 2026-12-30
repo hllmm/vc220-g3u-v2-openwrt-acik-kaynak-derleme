@@ -115,7 +115,7 @@ bash deneysel/dual-vpe/derle.sh dsl
 bash deneysel/dual-vpe/derle.sh fiber
 ```
 
-Deneysel çıktılar `cikti/dual-vpe/dsl/` ve `cikti/dual-vpe/fiber/` altındadır. `initramfs-kernel.bin` RAM için çekirdek çıktısıdır. Bu cihazın önyükleyicisiyle yüklenebilirliği doğrulanmadı. `sysupgrade.bin` ayrı bir yükseltme imajıdır. Deneme betikleri cihaza bağlanmaz ve flash'a yazmaz.
+Güncel kaynaklar `cikti/rc6-reload/` altındaki `dsl/` ve `fiber/` dizinlerine paketlenir. Önceki çıktılar `cikti/rc6-local/`, `cikti/rc5-local/`, `cikti/rc4-local/`, `cikti/rc3-local/`, `cikti/dual-vpe/` ve `cikti/whnat/` altında korunur. `initramfs-kernel.bin` RAM için çekirdek çıktısıdır. Bu cihazın önyükleyicisiyle yüklenebilirliği doğrulanmadı. `sysupgrade.bin` ayrı bir yükseltme imajıdır. Deneme betikleri cihaza bağlanmaz ve flash'a yazmaz.
 
 ## Cihazda ölçüm
 

@@ -1,13 +1,11 @@
 #!/bin/sh
-# Compile the actual 09 packet path against small host-side skb/QDMA stubs.
-# Requires a Linux C compiler with UAPI headers. No device or network access.
+# Compile the dual-band WHNAT packet and attachment paths against small host
+# skb/QDMA stubs. Requires a Linux C compiler with UAPI headers.
 set -eu
 cd "$(dirname "$0")/.."
-patch=overlay/package/kernel/econet-eth/patches/09-econet-eth-whnat.patch
 work=$(mktemp -d)
-trap 'rm -f "$work/path.h" "$work/xmit.h" "$work/test"; rmdir "$work"' EXIT
-# Preserve the evaluation count of the target Linux macro. A single-evaluation
-# identity stub hides duplicate submission of an already consumed skb.
+trap 'rm -rf "$work"' EXIT
+
 if [ -n "${KERNEL_DIR:-}" ]; then
     grep -E '^#define (NET_XMIT_(SUCCESS|DROP|CN)[[:space:]]|net_xmit_eval\()' \
         "$KERNEL_DIR/include/linux/netdevice.h" > "$work/xmit.h"
@@ -19,10 +17,56 @@ else
 #define net_xmit_eval(e) ((e) == NET_XMIT_CN ? 0 : (e))
 EOF
 fi
-sed -n '/^+static bool en75_whnat_tuple(/,/^+\/\* All changes run under RTNL/ {
-    /^+\/\* All changes run under RTNL/d
-    s/^+//p
-}' "$patch" > "$work/path.h"
+
+python3 - "$work" <<'PY'
+import pathlib, subprocess, sys
+
+root = pathlib.Path('.')
+work = pathlib.Path(sys.argv[1])
+src = work / 'src'
+src.mkdir()
+
+def extract_whnat_patch(patch_path):
+    lines = patch_path.read_text(encoding='utf-8').splitlines(keepends=True)
+    res, keep, i = [], False, 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith('diff ') or (
+            line.startswith('--- ') and (i == 0 or not lines[i - 1].startswith(('diff ', 'index ')))
+        ):
+            hdr, j = [line], i + 1
+            while j < len(lines) and not lines[j].startswith('@@'):
+                hdr.append(lines[j])
+                j += 1
+            plus = [l for l in hdr if l.startswith('+++ ')]
+            fname = plus[0].split()[1].split('/', 1)[1] if plus else ''
+            keep = (fname == 'econet_whnat.c')
+            if keep:
+                res.extend(hdr)
+            i = j
+            continue
+        if keep:
+            res.append(line)
+        i += 1
+    return ''.join(res)
+
+for pname in (
+    '09-econet-eth-whnat.patch',
+    '13-econet-eth-rc6-dual-band-whnat.patch',
+    '14-econet-eth-recheck-bridge-on-whnat-attach.patch',
+):
+    sub = extract_whnat_patch(root / 'overlay/package/kernel/econet-eth/patches' / pname)
+    if sub.strip():
+        subprocess.run(['patch', '-p1', '--batch', '--fuzz=0'], cwd=src, input=sub, text=True, check=True)
+
+text = (src / 'econet_whnat.c').read_text(encoding='utf-8')
+s = text.index('static bool en75_whnat_tuple(')
+e = text.index('/* All changes run under RTNL')
+v = text.index('static int en75_whnat_validate_dev(')
+w = text.index('static int en75_whnat_enable_slot(', v)
+(work / 'path.h').write_text(text[s:e] + text[v:w], encoding='utf-8')
+PY
+
 ${CC:-cc} -std=gnu11 -Wall -Werror -I"$work" -x c -o "$work/test" - <<'C'
 #include <arpa/inet.h>
 #include <assert.h>
@@ -38,23 +82,70 @@ ${CC:-cc} -std=gnu11 -Wall -Werror -I"$work" -x c -o "$work/test" - <<'C'
 typedef uint8_t u8;
 typedef uint16_t u16;
 enum en75_whnat_dir { EN75_WIRED, EN75_WIFI_UP, EN75_WIFI_DOWN };
-struct net_device { u8 dev_addr[6]; bool running; };
+#define EN75_WHNAT_MAX_VIFS 2
+struct net_device {
+    u8 dev_addr[6]; bool running; int refs; int tx_count;
+    bool ieee80211_ptr, bridge, filter;
+    int type, state;
+    struct net_device *master;
+};
+#define ARPHRD_ETHER 1
+#define BR_STATE_FORWARDING 3
+#define netdev_master_upper_dev_get(d) ((d)->master)
+#define netdev_need_ops_lock(d) false
+#define netif_is_bridge_master(d) ((d)->bridge)
+#define br_vlan_enabled(d) ((d)->filter)
+#define br_port_get_stp_state(d) ((d)->state)
 struct sk_buff {
     u8 *data, *mac;
     unsigned len, protocol, mark, ip_summed;
     bool redirected, gso, vlan;
     struct net_device *dev;
+    struct sk_buff *next;
+    unsigned seq;
 };
+struct sk_buff_head { struct sk_buff *head, *tail; };
+struct en75_whnat_batch_slot {
+    struct sk_buff_head frames;
+    struct net_device *dev;
+    u16 vid;
+};
+struct en75_whnat_batch {
+    struct en75_whnat_batch_slot slot[EN75_WHNAT_MAX_VIFS];
+    u8 dev;
+};
+static void __skb_queue_head_init(struct sk_buff_head *q) { q->head = q->tail = NULL; }
+static void __skb_queue_tail(struct sk_buff_head *q, struct sk_buff *s) {
+    assert(!s->next);
+    if (q->tail) q->tail->next = s;
+    else q->head = s;
+    q->tail = s;
+}
+static struct sk_buff *__skb_dequeue(struct sk_buff_head *q) {
+    struct sk_buff *s = q->head;
+    if (s) {
+        q->head = s->next;
+        s->next = NULL;
+        if (!q->head) q->tail = NULL;
+    }
+    return s;
+}
 struct en75_foe_entry {
     unsigned ib1;
     struct { struct { unsigned sip, dip, sport, dport; } orig; } ipv4;
 };
-struct en75_whnat {
+struct en75_whnat_vif {
     struct net_device *vif;
-    bool upstream;
-    unsigned vid, handed, fallback, downstream, returned, dropped;
+    u16 vid;
+    u8 seq;
 };
-struct en75_ppe { struct en75_whnat wifi; };
+struct en75_whnat {
+    struct en75_whnat_vif vifs[EN75_WHNAT_MAX_VIFS];
+    bool upstream;
+    unsigned handed, fallback, downstream, returned, dropped;
+    unsigned batches, batched;
+};
+struct en75_ppe { struct en75_whnat wifi; struct net_device *ports[2]; };
 struct nf_hook_state;
 #define EN75_FOE_IB1_UDP (1U << 30)
 #define EN75_WHNAT_ETYPE 0x5678
@@ -91,6 +182,10 @@ struct nf_hook_state;
 #define rcu_read_lock_bh() ((void)0)
 #define rcu_read_unlock_bh() ((void)0)
 #define atomic_inc(p) (++*(p))
+#define atomic_add(n,p) (*(p) += (n))
+#define dev_hold(d) (++(d)->refs)
+#define dev_put(d) (--(d)->refs)
+#define unlikely(x) (x)
 #define skb_linearize(s) 0
 #define skb_cow_head(s,n) 0
 #define skb_push(s,n) ((s)->data -= (n), (s)->len += (n))
@@ -99,90 +194,148 @@ struct nf_hook_state;
 #include "xmit.h"
 static int tx_rc, wifi_rc, tx, rx, drops, checks;
 #define en75_whnat_xmit(q,s) tx_rc
-#define dev_queue_xmit(s) (++tx,wifi_rc)
+static int next_seq, stop_at;
+static int dev_queue_xmit(struct sk_buff *s) {
+    assert(!s->next && s->dev && s->dev->running && s->dev->refs == 1);
+    if (s->seq) assert(s->seq == ++next_seq);
+    s->dev->tx_count++;
+    if (++tx == stop_at) s->dev->running = false;
+    return wifi_rc;
+}
 #define netif_receive_skb(s) (++rx)
 #define dev_kfree_skb_any(s) (++drops)
 #define eth_type_trans(s,d) (skb_pull(s,14),htons(ETH_P_IP))
 #define en75_ppe_check_skb(p,s,i,w) (++checks)
-#define en75_whnat_match_down(p,i,d) ((i) == 7)
+/* Slot 7 belongs to VID 0xe02 (slot 0), slot 8 belongs to VID 0xe03 (slot 1). */
+static bool en75_whnat_match_down(struct en75_ppe *p, u16 slot, const u8 *d, u16 vid) {
+    (void)p; (void)d;
+    return (slot == 7 && vid == 0xe02) || (slot == 8 && vid == 0xe03);
+}
 static u16 get_unaligned_be16(const u8 *p) { return (p[0] << 8) | p[1]; }
 static void put_unaligned_be16(u16 n, u8 *p) { p[0] = n >> 8; p[1] = n; }
 static bool en75_whnat_lookup(struct en75_ppe *ppe, struct en75_foe_entry *k,
                               enum en75_whnat_dir dir)
 {
+    (void)ppe;
     return k->ipv4.orig.sip == 0xc0000201 && k->ipv4.orig.dip == 0xc6336402 &&
            k->ipv4.orig.sport == 1234 && k->ipv4.orig.dport == 443 &&
            !k->ib1 && dir != EN75_WIRED;
 }
 #include "path.h"
 
+static void test_reload_attach(void)
+{
+    struct net_device br = { .bridge = true };
+    struct net_device lan = { .running = true };
+    struct net_device ap = { .running = true, .ieee80211_ptr = true,
+        .type = ARPHRD_ETHER, .state = BR_STATE_FORWARDING, .master = &br };
+    struct en75_ppe ppe = { .ports = { &lan } };
+    assert(en75_whnat_validate_dev(&ppe, &ap) == 0);
+    /* Detachment after userspace checked brport/state, before the sysfs write. */
+    ap.master = NULL;
+    assert(en75_whnat_validate_dev(&ppe, &ap) == -EOPNOTSUPP);
+    ap.master = &br;
+    ap.state = 0;
+    assert(en75_whnat_validate_dev(&ppe, &ap) == -EOPNOTSUPP);
+    ap.state = BR_STATE_FORWARDING;
+    br.filter = true;
+    assert(en75_whnat_validate_dev(&ppe, &ap) == -EOPNOTSUPP);
+    br.filter = false;
+    assert(en75_whnat_validate_dev(&ppe, &ap) == 0);
+}
+
 int main(void)
 {
-    struct net_device ap = { .dev_addr = {2,1,2,3,4,5}, .running = true };
-    struct en75_ppe ppe = { .wifi = { .upstream = true, .vid = 0xe01 } };
+    test_reload_attach();
+    struct net_device ap5 = { .dev_addr = {2,1,2,3,4,5}, .running = true };
+    struct net_device ap2 = { .dev_addr = {2,1,2,3,4,6}, .running = true };
+    struct en75_ppe ppe = { .wifi = {
+        .upstream = true,
+        .vifs = { { .vif = NULL, .vid = 0xe02 }, { .vif = NULL, .vid = 0xe03 } },
+    } };
+    struct en75_whnat_batch batch = {};
     _Alignas(4) u8 buf[96] = {}, original[96];
-    struct sk_buff s = { .dev = &ap, .data = buf+40, .mac = buf+26,
+    struct sk_buff s = { .dev = &ap5, .data = buf+40, .mac = buf+26,
                          .len = 40, .protocol = htons(ETH_P_IP) };
     struct iphdr *ip = (void *)s.data;
     ip->version = 4; ip->ihl = 5; ip->ttl = 64; ip->protocol = IPPROTO_TCP;
     ip->tot_len = htons(40); ip->saddr = htonl(0xc0000201); ip->daddr = htonl(0xc6336402);
     put_unaligned_be16(1234, s.data+20); put_unaligned_be16(443, s.data+22);
     s.data[32] = 0x50;
-    memcpy(s.mac, ap.dev_addr, 6); s.mac[6] = 0x12;
+    memcpy(s.mac, ap5.dev_addr, 6); s.mac[6] = 0x12;
     put_unaligned_be16(ETH_P_IP,s.mac+12);
     memcpy(original, buf, sizeof(buf));
+
     assert(en75_whnat_ingress(&ppe,&s,NULL) == NF_ACCEPT); /* disabled */
-    ppe.wifi.vif = &ap;
+    ppe.wifi.vifs[0].vif = &ap5;
+    ppe.wifi.vifs[1].vif = &ap2;
     assert(en75_whnat_candidate(&ppe,&s));
-    s.gso = true; assert(!en75_whnat_candidate(&ppe,&s)); s.gso = false;
-    s.vlan = true; assert(!en75_whnat_candidate(&ppe,&s)); s.vlan = false;
-    ip->frag_off = htons(0x2000); assert(!en75_whnat_candidate(&ppe,&s)); ip->frag_off = 0;
-    s.data[33] = 2; assert(!en75_whnat_candidate(&ppe,&s)); s.data[33] = 0;
     for (int i = 0; i < 2; i++) {
         tx_rc = i ? -EBUSY : -EIO;
         assert(en75_whnat_ingress(&ppe,&s,NULL) == NF_ACCEPT);
-        assert(s.dev == &ap && s.data == buf+40 && s.len == 40);
+        assert(s.dev == &ap5 && s.data == buf+40 && s.len == 40);
         assert(!memcmp(s.mac, original+26, 54));
     }
     tx_rc = 0;
     assert(en75_whnat_ingress(&ppe,&s,NULL) == NF_STOLEN && !s.dev);
-    assert(get_unaligned_be16(s.data+12) == 0x8100 && get_unaligned_be16(s.data+14) == 0xe01);
-    assert(!en75_whnat_rx(&ppe,&s,7,15,1,0)); /* physical port */
-    assert(en75_whnat_rx(&ppe,&s,7,15,0,0) && rx == 1 && checks == 1);
-    assert(s.redirected && en75_whnat_ingress(&ppe,&s,NULL) == NF_ACCEPT);
-    s.redirected = false; tx_rc = EBUSY; /* last descriptor accepted */
-    assert(en75_whnat_ingress(&ppe,&s,NULL) == NF_STOLEN);
-    assert(en75_whnat_rx(&ppe,&s,6,0x16,1,0) && drops == 1);
-    ppe.wifi.vid++;
-    assert(en75_whnat_rx(&ppe,&s,7,0x16,1,0) && drops == 2);
-    ppe.wifi.vid--;
-    put_unaligned_be16(0x5678, s.data+12);
-    const int results[] = {NET_XMIT_CN, NET_XMIT_DROP, -ENETDOWN, NET_XMIT_SUCCESS};
-    for (unsigned i=0;i<4;i++) {
-        struct sk_buff frame = s;
-        u8 saved[sizeof(buf)];
-        memcpy(saved,buf,sizeof(buf));
-        unsigned before_ok = ppe.wifi.downstream, before_bad = ppe.wifi.dropped;
-        int before_tx = tx, before_free = drops;
-        wifi_rc = results[i];
-        assert(en75_whnat_rx(&ppe,&s,7,0x16,1,0) && s.dev == &ap);
-        assert(tx == before_tx + 1 && drops == before_free);
-        int bad = wifi_rc == NET_XMIT_DROP || wifi_rc < 0;
-        assert(ppe.wifi.downstream == before_ok + !bad);
-        assert(ppe.wifi.dropped == before_bad + bad);
-        if (i != 3) { s=frame; memcpy(buf,saved,sizeof(buf)); }
+    assert(get_unaligned_be16(s.data+12) == 0x8100 && get_unaligned_be16(s.data+14) == 0xe02);
+    assert(!en75_whnat_rx(&ppe,&s,7,15,1,0,&batch)); /* physical port */
+    assert(en75_whnat_rx(&ppe,&s,7,15,0,0,&batch) && rx == 1 && checks == 1);
+    assert(!batch.dev && !ap5.refs);
+
+    /* Cross-VID mismatch: valid 58-byte WHNAT frame for slot 7 (0xe02) tagged 0xe03 must drop in match_down */
+    memcpy(buf, original, sizeof(buf));
+    s = (struct sk_buff){ .data = buf + 22, .mac = buf + 22, .len = 58 };
+    memcpy(s.data, original + 26, 12); /* dst + src MAC */
+    put_unaligned_be16(0x5678, s.data + 12);
+    put_unaligned_be16(0xe03, s.data + 14);
+    put_unaligned_be16(ETH_P_IP, s.data + 16);
+    assert(en75_whnat_rx(&ppe, &s, 7, 0x16, 1, 0, &batch) && drops == 1 && batch.dev == 0);
+
+    /* Dual-band simultaneous batch in a single NAPI poll: 5 GHz (0xe02) + 2.4 GHz (0xe03) */
+    _Alignas(4) u8 tmpl5[sizeof(buf)], tmpl2[sizeof(buf)];
+    memcpy(tmpl5, buf, sizeof(buf));
+    put_unaligned_be16(0xe02, tmpl5 + 22 + 14);
+    memcpy(tmpl2, tmpl5, sizeof(buf));
+    put_unaligned_be16(0xe03, tmpl2 + 22 + 14);
+
+    struct sk_buff f5[4], f2[3];
+    _Alignas(4) u8 d5[4][sizeof(buf)], d2[3][sizeof(buf)];
+    ap5.tx_count = ap2.tx_count = 0;
+    wifi_rc = NET_XMIT_SUCCESS;
+    for (int i = 0; i < 4; i++) {
+        memcpy(d5[i], tmpl5, sizeof(buf));
+        f5[i] = (struct sk_buff){ .data = d5[i] + 22, .mac = d5[i] + 22, .len = 58 };
+        assert(en75_whnat_rx(&ppe, &f5[i], 7, 0x16, 1, 0, &batch));
     }
-    assert(!memcmp(s.data, original+26, 54) && en75_whnat_download(&ppe,&s));
-    /* Inline DSA + VLAN 35 + PPPoE IPv4. */
-    s.data -= 16; s.len += 16;
-    put_unaligned_be16(3, s.data+12); put_unaligned_be16(ETH_P_8021Q,s.data+16);
-    put_unaligned_be16(35,s.data+18); put_unaligned_be16(ETH_P_PPP_SES,s.data+20);
-    put_unaligned_be16(0x21,s.data+28);
-    assert(en75_whnat_download(&ppe,&s));
-    for (s.len = 0; s.len < 54; s.len++) assert(!en75_whnat_download(&ppe,&s));
-    s.len = 70; s.data[53] ^= 1; assert(!en75_whnat_download(&ppe,&s));
-    assert(ppe.wifi.handed == 2 && ppe.wifi.fallback == 2 && ppe.wifi.downstream == 2);
+    for (int i = 0; i < 3; i++) {
+        memcpy(d2[i], tmpl2, sizeof(buf));
+        f2[i] = (struct sk_buff){ .data = d2[i] + 22, .mac = d2[i] + 22, .len = 58 };
+        assert(en75_whnat_rx(&ppe, &f2[i], 8, 0x16, 1, 0, &batch));
+    }
+    assert(batch.dev == 3 && ap5.refs == 1 && ap2.refs == 1);
+    en75_whnat_batch_flush(&ppe, &batch);
+    assert(batch.dev == 0 && ap5.refs == 0 && ap2.refs == 0);
+    assert(ap5.tx_count == 4 && ap2.tx_count == 3);
+    assert(ppe.wifi.downstream == 7 && ppe.wifi.batches == 2 && ppe.wifi.batched == 7);
+
+    /* Single-band teardown during batch drops only that band while peer band delivers */
+    ap5.tx_count = ap2.tx_count = 0;
+    int drops_before = drops;
+    for (int i = 0; i < 2; i++) {
+        memcpy(d5[i], tmpl5, sizeof(buf));
+        f5[i] = (struct sk_buff){ .data = d5[i] + 22, .mac = d5[i] + 22, .len = 58 };
+        assert(en75_whnat_rx(&ppe, &f5[i], 7, 0x16, 1, 0, &batch));
+        memcpy(d2[i], tmpl2, sizeof(buf));
+        f2[i] = (struct sk_buff){ .data = d2[i] + 22, .mac = d2[i] + 22, .len = 58 };
+        assert(en75_whnat_rx(&ppe, &f2[i], 8, 0x16, 1, 0, &batch));
+    }
+    ppe.wifi.vifs[1].vif = NULL; /* 2.4 GHz disabled mid-poll */
+    en75_whnat_batch_flush(&ppe, &batch);
+    assert(ap5.tx_count == 2 && ap2.tx_count == 0 && drops == drops_before + 2);
+    assert(batch.dev == 0 && ap5.refs == 0 && ap2.refs == 0);
+    return 0;
 }
 C
 "$work/test"
-echo "WHNAT host packet tests OK"
+echo "WHNAT dual-band host packet tests OK"

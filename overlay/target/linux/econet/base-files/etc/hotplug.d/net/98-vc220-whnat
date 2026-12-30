@@ -1,0 +1,23 @@
+#!/bin/sh
+# Fast event-driven WHNAT re-attach when a selected AP comes up or moves.
+
+case "$ACTION" in
+	add|move|register) ;;
+	*) exit 0 ;;
+esac
+
+case "$DEVICENAME" in
+	phy0-ap0|phy1-ap0) ;;
+	*) exit 0 ;;
+esac
+
+target_file=/var/run/vc220-whnat.target
+[ -r "$target_file" ] || exit 0
+read -r target < "$target_file" 2>/dev/null || exit 0
+case " $target " in
+	*" $DEVICENAME "*) ;;
+	*) exit 0 ;;
+esac
+
+[ -x /etc/init.d/vc220-whnat ] && /etc/init.d/vc220-whnat retry >/dev/null 2>&1 &
+exit 0

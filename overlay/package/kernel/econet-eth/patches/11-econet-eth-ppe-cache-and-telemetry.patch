@@ -1,0 +1,229 @@
+EN751221: PPE cache flush telemetry, timeout fallback, batched WHNAT flush
+and lockless-fast-path WHNAT lock contention accounting.
+
+RC.5: measure PPE cache flush duration and timeouts (safely leaving cache
+bypassed on timeout instead of re-enabling stale entries), coalesce
+en75_whnat_flush() invalidations into a single PPE cache clear, and count
+ppe->lock contention on en75_whnat_match_down() via spin_trylock_bh().
+
+--- a/econet_ppe.c
++++ b/econet_ppe.c
+@@ -15,6 +15,7 @@
+ #include <linux/ipv6.h>
+ #include <linux/jhash.h>
+ #include <linux/jiffies.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+@@ -89,18 +90,36 @@
+ 	return readl(ppe->fe_base + EN75_FE_TIMESTAMP) & 0x7fffU;
+ }
+ 
+-/* Stok PpeCleanCache751221 / ppeCacheClearAll ile birebir uyumlu önbellek temizleme */
++/* Stok PpeCleanCache751221 / ppeCacheClearAll ile uyumlu önbellek temizleme.
++ * Zaman aşımında eski FOE önbelleğini yeniden açmak yerine güvenli baypas uygular.
++ */
+ static void en75_ppe_cache_clear_all(struct en75_ppe *ppe)
+ {
++	u64 start, elapsed;
+ 	u32 val;
++	int ret;
+ 
+ 	if (!(ppe_r32(ppe, EN75_PPE_CAH_CTRL_751221) & EN75_PPE_CAH_CTRL_EN))
+ 		return;
+ 
++	start = ktime_get_ns();
+ 	ppe_m32(ppe, EN75_PPE_CAH_CTRL_751221, EN75_PPE_CAH_CTRL_EN, 0);
+ 	ppe_w32(ppe, EN75_PPE_CAH_CMD, EN75_PPE_CAH_CMD_CLEAR_ALL);
+-	readl_poll_timeout_atomic(ppe->ppe_base + EN75_PPE_CAH_CMD, val,
+-				  !(val & EN75_PPE_CAH_CMD_REQ), 1, 500);
++	ret = readl_poll_timeout_atomic(ppe->ppe_base + EN75_PPE_CAH_CMD, val,
++					!(val & EN75_PPE_CAH_CMD_REQ), 1, 500);
++	elapsed = ktime_get_ns() - start;
++	ppe->stats.cache_flush_ns_total += elapsed;
++	if (elapsed > ppe->stats.cache_flush_ns_max)
++		ppe->stats.cache_flush_ns_max = elapsed;
++
++	if (unlikely(ret)) {
++		ppe->stats.cache_flush_timeout++;
++		dev_warn_ratelimited(ppe->dev,
++				     "EN751221 PPE cache flush timeout (%llu ns); bypassing cache\n",
++				     elapsed);
++		return;
++	}
++
+ 	ppe_m32(ppe, EN75_PPE_CAH_CTRL_751221, EN75_PPE_CAH_CTRL_EN,
+ 		EN75_PPE_CAH_CTRL_EN);
+ 	ppe->stats.cache_flush++;
+@@ -198,17 +217,18 @@
+ 	ppe->stats.bind_ok++;
+ }
+ 
+-static void en75_ppe_clear_hw_locked(struct en75_ppe *ppe,
+-				     struct en75_flow_entry *entry)
++static bool en75_ppe_clear_hw_locked(struct en75_ppe *ppe,
++				     struct en75_flow_entry *entry,
++				     bool flush)
+ {
+ 	struct en75_foe_entry *hwe;
+ 	u32 ib1;
+ 
+ 	if (entry->hw_hash >= EN75_PPE_ENTRIES)
+-		return;
++		return false;
+ 
+ 	if (ppe->owner[entry->hw_hash] != entry)
+-		return;
++		return false;
+ 	ppe->owner[entry->hw_hash] = NULL;
+ 	hwe = &ppe->foe_table[entry->hw_hash];
+ 	ib1 = READ_ONCE(hwe->ib1);
+@@ -217,8 +237,10 @@
+ 	WRITE_ONCE(hwe->ib1, ib1);
+ 	dma_wmb();
+ 
+-	en75_ppe_cache_clear_all(ppe);
++	if (flush)
++		en75_ppe_cache_clear_all(ppe);
+ 	entry->hw_hash = 0xffff;
++	return true;
+ }
+ 
+ static inline u32 en75_ppe_pack_check(u16 gen, u16 ts)
+@@ -309,7 +331,7 @@
+ 			continue;
+ 
+ 		if (entry->hw_hash != 0xffff && entry->hw_hash != ppe_entry)
+-			en75_ppe_clear_hw_locked(ppe, entry);
++			en75_ppe_clear_hw_locked(ppe, entry, true);
+ 
+ 		en75_ppe_commit_hw_locked(ppe, entry, ppe_entry);
+ 		matched = true;
+@@ -344,14 +366,20 @@
+ bool en75_whnat_match_down(struct en75_ppe *ppe, u16 slot, const u8 *dest)
+ {
+ 	struct en75_flow_entry *entry;
++	bool ok;
+ 
+ 	if (slot >= EN75_PPE_ENTRIES)
+ 		return false;
+ 
+-	guard(spinlock_bh)(&ppe->lock);
++	if (unlikely(!spin_trylock_bh(&ppe->lock))) {
++		atomic_inc(&ppe->wifi.lock_contended);
++		spin_lock_bh(&ppe->lock);
++	}
+ 	entry = ppe->owner[slot];
+-	return entry && entry->dir == EN75_WIFI_DOWN &&
+-	       ether_addr_equal(dest, entry->data.ipv4.l2.dmac);
++	ok = entry && entry->dir == EN75_WIFI_DOWN &&
++	     ether_addr_equal(dest, entry->data.ipv4.l2.dmac);
++	spin_unlock_bh(&ppe->lock);
++	return ok;
+ }
+ 
+ /* Mangle (NAT/MAC düzenleme) yardımcı fonksiyonları */
+@@ -783,9 +811,12 @@
+ 	return 0;
+ }
+ 
+-static void en75_ppe_remove_flow(struct en75_ppe *ppe,
+-				 struct en75_flow_entry *entry)
++static bool en75_ppe_remove_flow(struct en75_ppe *ppe,
++				 struct en75_flow_entry *entry,
++				 bool flush)
+ {
++	bool cleared;
++
+ 	rhashtable_remove_fast(&ppe->flow_table, &entry->node,
+ 			       en75_flow_ht_params);
+ 
+@@ -793,11 +824,12 @@
+ 	hlist_del(&entry->bucket_node);
+ 	if (ppe->active_flows)
+ 		WRITE_ONCE(ppe->active_flows, ppe->active_flows - 1);
+-	en75_ppe_clear_hw_locked(ppe, entry);
++	cleared = en75_ppe_clear_hw_locked(ppe, entry, flush);
+ 	ppe->stats.flow_del++;
+ 	spin_unlock_bh(&ppe->lock);
+ 
+ 	kfree(entry);
++	return cleared;
+ }
+ 
+ static int en75_ppe_flow_destroy(struct en75_ppe *ppe,
+@@ -810,7 +842,7 @@
+ 	if (!entry)
+ 		return -ENOENT;
+ 
+-	en75_ppe_remove_flow(ppe, entry);
++	en75_ppe_remove_flow(ppe, entry, true);
+ 	return 0;
+ }
+ 
+@@ -819,13 +851,22 @@
+ {
+ 	struct en75_flow_entry *entry;
+ 	struct hlist_node *tmp;
++	unsigned int cleared = 0;
+ 	int i;
+ 
+ 	lockdep_assert_held(&ppe->tc_lock);
+ 	for (i = 0; i < EN75_PPE_SW_BUCKETS; i++) {
+ 		hlist_for_each_entry_safe(entry, tmp, &ppe->sw_buckets[i], bucket_node)
+-			if (entry->dir != EN75_WIRED)
+-				en75_ppe_remove_flow(ppe, entry);
++			if (entry->dir != EN75_WIRED &&
++			    en75_ppe_remove_flow(ppe, entry, false))
++				cleared++;
++	}
++	if (cleared) {
++		spin_lock_bh(&ppe->lock);
++		en75_ppe_cache_clear_all(ppe);
++		if (cleared > 1)
++			ppe->stats.cache_flush_batched += cleared - 1;
++		spin_unlock_bh(&ppe->lock);
+ 	}
+ }
+ 
+@@ -1025,6 +1066,7 @@
+ 	seq_printf(m, "whnat_batched  : %d\n", atomic_read(&wifi->batched));
+ 	seq_printf(m, "whnat_fallback : %d\n", atomic_read(&wifi->fallback));
+ 	seq_printf(m, "whnat_dropped  : %d\n", atomic_read(&wifi->dropped));
++	seq_printf(m, "whnat_lock_contended: %d\n", atomic_read(&wifi->lock_contended));
+ 	seq_printf(m, "enabled        : %d\n", ppe->enabled);
+ 	seq_printf(m, "wan_dp         : %u\n", ppe_wan_dp);
+ 	seq_printf(m, "foe_entries    : %u\n", EN75_PPE_ENTRIES);
+@@ -1037,6 +1079,10 @@
+ 	seq_printf(m, "flow_add       : %llu\n", ppe->stats.flow_add);
+ 	seq_printf(m, "flow_del       : %llu\n", ppe->stats.flow_del);
+ 	seq_printf(m, "cache_flush    : %llu\n", ppe->stats.cache_flush);
++	seq_printf(m, "cache_flush_timeout : %llu\n", ppe->stats.cache_flush_timeout);
++	seq_printf(m, "cache_flush_batched : %llu\n", ppe->stats.cache_flush_batched);
++	seq_printf(m, "cache_flush_ns_total: %llu\n", ppe->stats.cache_flush_ns_total);
++	seq_printf(m, "cache_flush_ns_max  : %llu\n", ppe->stats.cache_flush_ns_max);
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(en75_ppe_stats);
+--- a/econet_ppe.h
++++ b/econet_ppe.h
+@@ -242,6 +242,10 @@
+ 	u64 flow_add;
+ 	u64 flow_del;
+ 	u64 cache_flush;
++	u64 cache_flush_timeout;
++	u64 cache_flush_batched;
++	u64 cache_flush_ns_total;
++	u64 cache_flush_ns_max;
+ };
+ 
+ struct en75_qdma;
+@@ -280,6 +284,7 @@
+ 	atomic_t batched;
+ 	atomic_t fallback;
+ 	atomic_t dropped;
++	atomic_t lock_contended;
+ };
+ 
+ struct en75_ppe {

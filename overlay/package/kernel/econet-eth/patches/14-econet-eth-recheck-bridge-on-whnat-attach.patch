@@ -1,0 +1,21 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] net: econet: reject a detached AP during WHNAT reattachment
+
+The service checks brport/state before writing sysfs. During wifi reload
+the AP can lose its master in between. Revalidate the forwarding bridge
+under RTNL for every requested target, before changing any active slot.
+
+--- a/econet_whnat.c
++++ b/econet_whnat.c
+@@ -355,8 +355,9 @@
+ 	if (!dev->ieee80211_ptr || dev->type != ARPHRD_ETHER ||
+ 	    netdev_need_ops_lock(dev) || !netif_running(dev) ||
+ 	    !netif_running(ppe->ports[0]) ||
+-	    (master && (!netif_is_bridge_master(master) || br_vlan_enabled(master) ||
+-			br_port_get_stp_state(dev) != BR_STATE_FORWARDING)))
++	    !master || !netif_is_bridge_master(master) ||
++	    br_vlan_enabled(master) ||
++	    br_port_get_stp_state(dev) != BR_STATE_FORWARDING)
+ 		return -EOPNOTSUPP;
+ 	return 0;
+ }

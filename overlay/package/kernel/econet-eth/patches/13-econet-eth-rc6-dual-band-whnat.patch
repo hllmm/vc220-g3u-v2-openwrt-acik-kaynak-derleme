@@ -1,0 +1,716 @@
+EN751221: RC.6 dual-band simultaneous WHNAT (up to 2 APs, e.g. 5 GHz + 2.4 GHz).
+
+Use bit 0 of the internal 0xe00..0xeff session VID to index two independent
+WHNAT slots in O(1), match VID inside RCU-protected en75_whnat_match_down()
+for roam isolation, flush per-slot on single-band teardown without disrupting
+the peer band, and accept one or two space/comma-separated AP names via sysfs.
+
+--- a/econet_ppe.c
++++ b/econet_ppe.c
+@@ -52,6 +52,7 @@
+ 	unsigned long cookie;
+ 	struct en75_foe_entry data;
+ 	enum en75_whnat_dir dir;
++	u8 whnat_slot;
+ 	u16 sw_bucket;
+ 	u16 hw_hash; /* 0xffff = henuz donanima baglanmadi */
+ 	unsigned long lastused;
+@@ -293,7 +294,8 @@
+ 	 * tuples. A new rule still invalidates old stamps via flow_gen.
+ 	 */
+ 	if (!from_wifi && en75_ppe_check_cooled(ppe, ppe_entry, gen) &&
+-	    (!rcu_access_pointer(ppe->wifi.vif) ||
++	    ((!rcu_access_pointer(ppe->wifi.vifs[0].vif) &&
++	      !rcu_access_pointer(ppe->wifi.vifs[1].vif)) ||
+ 	     !en75_whnat_download(ppe, skb))) {
+ 		ppe->stats.check_skip++;
+ 		return;
+@@ -369,7 +371,7 @@
+ 	return false;
+ }
+ 
+-bool en75_whnat_match_down(struct en75_ppe *ppe, u16 slot, const u8 *dest)
++bool en75_whnat_match_down(struct en75_ppe *ppe, u16 slot, const u8 *dest, u16 vid)
+ {
+ 	struct en75_flow_entry *entry;
+ 	bool ok;
+@@ -380,6 +382,7 @@
+ 	rcu_read_lock();
+ 	entry = rcu_dereference(ppe->owner[slot]);
+ 	ok = entry && entry->dir == EN75_WIFI_DOWN &&
++	     entry->data.ipv4.l2.vlan1 == vid &&
+ 	     ether_addr_equal(dest, entry->data.ipv4.l2.dmac);
+ 	rcu_read_unlock();
+ 	return ok;
+@@ -566,6 +569,8 @@
+ 	struct flow_action_entry *act;
+ 	struct net_device *odev = NULL, *vif;
+ 	enum en75_whnat_dir dir = EN75_WIRED;
++	u16 whnat_vid = 0;
++	u8 whnat_slot = 0;
+ 	struct flow_match_meta meta;
+ 	int iif = 0;
+ 	struct en75_flow_mangle_ctx ctx = {};
+@@ -709,21 +714,33 @@
+ 	/* Only nft flowtable callbacks may nominate a wireless interface.
+ 	 * Do not infer a Wi-Fi destination from a bridge name or MAC alone.
+ 	 */
+-	vif = rcu_dereference_protected(ppe->wifi.vif, lockdep_is_held(&ppe->tc_lock));
+-	if (ft && vif && !is_ipv6 && netif_running(vif) &&
+-	    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
++	if (ft && !is_ipv6 && flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
+ 		flow_rule_match_meta(rule, &meta);
+ 		if (meta.mask->ingress_ifindex == ~0U)
+ 			iif = meta.key->ingress_ifindex;
+-		if (odev == vif && en75_whnat_wired_input(ppe, iif) &&
+-		    !ctx.vlan_num && !ctx.has_pppoe &&
+-		    is_valid_ether_addr(ctx.eth.h_dest) &&
+-		    is_valid_ether_addr(ctx.eth.h_source))
+-			dir = EN75_WIFI_DOWN;
+-		else if (iif == vif->ifindex && ppe->wifi.upstream &&
+-			 !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN) &&
+-			 !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN))
+-			dir = EN75_WIFI_UP;
++		for (i = 0; i < EN75_WHNAT_MAX_VIFS; i++) {
++			vif = rcu_dereference_protected(ppe->wifi.vifs[i].vif,
++							lockdep_is_held(&ppe->tc_lock));
++			if (!vif || !netif_running(vif))
++				continue;
++			if (odev == vif && en75_whnat_wired_input(ppe, iif) &&
++			    !ctx.vlan_num && !ctx.has_pppoe &&
++			    is_valid_ether_addr(ctx.eth.h_dest) &&
++			    is_valid_ether_addr(ctx.eth.h_source)) {
++				dir = EN75_WIFI_DOWN;
++				whnat_vid = ppe->wifi.vifs[i].vid;
++				whnat_slot = i;
++				break;
++			}
++			if (iif == vif->ifindex && ppe->wifi.upstream &&
++			    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN) &&
++			    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN)) {
++				dir = EN75_WIFI_UP;
++				whnat_vid = ppe->wifi.vifs[i].vid;
++				whnat_slot = i;
++				break;
++			}
++		}
+ 	}
+ 
+ 	if (is_vlan_dev(odev))
+@@ -781,7 +798,7 @@
+ 	if (dir == EN75_WIFI_DOWN) {
+ 		/* EN751221 BSWAP: native BE halfwords, etype in bits 31:16. */
+ 		foe.ipv4.l2.etype = EN75_WHNAT_ETYPE;
+-		foe.ipv4.l2.vlan1 = ppe->wifi.vid;
++		foe.ipv4.l2.vlan1 = whnat_vid;
+ 		foe.ib1 |= FIELD_PREP(EN75_FOE_IB1_BIND_VLAN_LAYER, 1) |
+ 			   FIELD_PREP(EN75_FOE_IB1_BIND_VPM, EN75_FOE_VPM_8100);
+ 	}
+@@ -791,6 +808,7 @@
+ 		return -ENOMEM;
+ 
+ 	entry->dir = dir;
++	entry->whnat_slot = whnat_slot;
+ 	entry->cookie = f->cookie;
+ 	entry->data = foe;
+ 	entry->sw_bucket = en75_foe_sw_bucket(&foe);
+@@ -850,7 +868,7 @@
+ }
+ 
+ /* tc_lock excludes insert/delete. RX only reads the lists under ppe->lock. */
+-void en75_whnat_flush(struct en75_ppe *ppe)
++void en75_whnat_flush_slot(struct en75_ppe *ppe, int slot)
+ {
+ 	struct en75_flow_entry *entry;
+ 	struct hlist_node *tmp;
+@@ -861,6 +879,7 @@
+ 	for (i = 0; i < EN75_PPE_SW_BUCKETS; i++) {
+ 		hlist_for_each_entry_safe(entry, tmp, &ppe->sw_buckets[i], bucket_node)
+ 			if (entry->dir != EN75_WIRED &&
++			    (slot < 0 || entry->whnat_slot == slot) &&
+ 			    en75_ppe_remove_flow(ppe, entry, false))
+ 				cleared++;
+ 	}
+@@ -873,6 +892,11 @@
+ 	}
+ }
+ 
++void en75_whnat_flush(struct en75_ppe *ppe)
++{
++	en75_whnat_flush_slot(ppe, -1);
++}
++
+ static int en75_ppe_flow_stats(struct en75_ppe *ppe,
+ 			       struct flow_cls_offload *f)
+ {
+@@ -1000,7 +1024,8 @@
+ 		if (!flow_block_cb_decref(block_cb)) {
+ 			if (type == TC_SETUP_FT) {
+ 				mutex_lock(&ppe->tc_lock);
+-				if (rcu_access_pointer(ppe->wifi.vif))
++				if (rcu_access_pointer(ppe->wifi.vifs[0].vif) ||
++				    rcu_access_pointer(ppe->wifi.vifs[1].vif))
+ 					en75_whnat_flush(ppe);
+ 				mutex_unlock(&ppe->tc_lock);
+ 			}
+@@ -1059,7 +1084,9 @@
+ 	struct en75_ppe *ppe = m->private;
+ 	struct en75_whnat *wifi = &ppe->wifi;
+ 
+-	seq_printf(m, "whnat_enabled  : %d\n", !!rcu_access_pointer(wifi->vif));
++	seq_printf(m, "whnat_enabled  : %d\n",
++		   !!rcu_access_pointer(wifi->vifs[0].vif) +
++		   !!rcu_access_pointer(wifi->vifs[1].vif));
+ 	seq_printf(m, "whnat_qdma     : %d\n", wifi->upstream);
+ 	seq_printf(m, "whnat_handed   : %d\n", atomic_read(&wifi->handed));
+ 	seq_printf(m, "whnat_completed: %d\n", atomic_read(&wifi->completed));
+--- a/econet_ppe.h
++++ b/econet_ppe.h
+@@ -252,29 +252,42 @@
+ struct en75_qdma;
+ struct en75_flow_entry;
+ 
+-/* One explicitly selected untagged AP. Use a new internal VID per session. */
++/* Up to two explicitly selected untagged APs (5 GHz + 2.4 GHz).
++ * Bit 0 of the session VID identifies the slot (0 or 1) in O(1).
++ */
+ #define EN75_WHNAT_ETYPE	0x5678
+ #define EN75_WHNAT_VID_BASE	0xe00
++#define EN75_WHNAT_MAX_VIFS	2
+ enum en75_whnat_dir {
+ 	EN75_WIRED,
+ 	EN75_WIFI_UP,
+ 	EN75_WIFI_DOWN,
+ };
+ 
+-/* Local to a single NAPI poll. Only the first skb takes a dev reference. */
+-struct en75_whnat_batch {
++struct en75_whnat_batch_slot {
+ 	struct sk_buff_head frames;
+ 	struct net_device *dev;
+ 	u16 vid;
+ };
+ 
+-struct en75_whnat {
++/* Local to a single NAPI poll. dev is a non-zero bitmask of queued slots. */
++struct en75_whnat_batch {
++	struct en75_whnat_batch_slot slot[EN75_WHNAT_MAX_VIFS];
++	u8 dev;
++};
++
++struct en75_whnat_vif {
+ 	struct net_device __rcu *vif;
+-	struct en75_qdma *lan;
+-	struct notifier_block nb;
+ 	struct nf_hook_ops hook;
+ 	netdev_features_t gro;
+ 	u16 vid;
++	u8 seq;
++};
++
++struct en75_whnat {
++	struct en75_whnat_vif vifs[EN75_WHNAT_MAX_VIFS];
++	struct en75_qdma *lan;
++	struct notifier_block nb;
+ 	bool registered;
+ 	bool upstream;
+ 	atomic_t handed;
+@@ -324,13 +337,14 @@
+ void en75_whnat_init(struct en75_ppe *ppe, struct en75_qdma *lan);
+ void en75_whnat_exit(struct en75_ppe *ppe);
+ void en75_whnat_flush(struct en75_ppe *ppe);
++void en75_whnat_flush_slot(struct en75_ppe *ppe, int slot);
+ bool en75_whnat_rx(struct en75_ppe *ppe, struct sk_buff *skb, u16 slot,
+ 		   u8 reason, u8 sport, int qdma, struct en75_whnat_batch *batch);
+ void en75_whnat_batch_flush(struct en75_ppe *ppe, struct en75_whnat_batch *batch);
+ bool en75_whnat_download(struct en75_ppe *ppe, const struct sk_buff *skb);
+ bool en75_whnat_lookup(struct en75_ppe *ppe, const struct en75_foe_entry *key,
+ 		       enum en75_whnat_dir dir);
+-bool en75_whnat_match_down(struct en75_ppe *ppe, u16 slot, const u8 *dest);
++bool en75_whnat_match_down(struct en75_ppe *ppe, u16 slot, const u8 *dest, u16 vid);
+ bool en75_whnat_qdma_ready(struct en75_qdma *qdma);
+ int en75_whnat_xmit(struct en75_qdma *qdma, struct sk_buff *skb);
+ int en75_ppe_setup_tc(struct en75_ppe *ppe, struct net_device *dev,
+--- a/econet_whnat.c
++++ b/econet_whnat.c
+@@ -2,6 +2,7 @@
+ /*
+  * EN751221 CPU/PPE handoff. Protocol based on Cristian Papa's XR500v
+  * WHNAT work (Cris7015/openwrt, 930-359 and 952). No mt76 ABI dependency.
++ * RC.6: dual-band simultaneous WHNAT (up to EN75_WHNAT_MAX_VIFS APs).
+  */
+ #include <linux/if_arp.h>
+ #include <linux/if_bridge.h>
+@@ -135,11 +136,17 @@
+ {
+ 	struct en75_ppe *ppe = priv;
+ 	struct en75_whnat *wifi = &ppe->wifi;
++	struct en75_whnat_vif *wv = NULL;
+ 	struct net_device *dev = skb->dev;
+-	int ret;
++	int i, ret;
+ 
+-	if (dev != rcu_dereference(wifi->vif) ||
+-	    !en75_whnat_candidate(ppe, skb))
++	for (i = 0; i < EN75_WHNAT_MAX_VIFS; i++) {
++		if (dev == rcu_dereference(wifi->vifs[i].vif)) {
++			wv = &wifi->vifs[i];
++			break;
++		}
++	}
++	if (!wv || !en75_whnat_candidate(ppe, skb))
+ 		return NF_ACCEPT;
+ 
+ 	if (skb_linearize(skb) || skb_cow_head(skb, VLAN_ETH_HLEN))
+@@ -151,7 +158,7 @@
+ 	skb_push(skb, VLAN_ETH_HLEN);
+ 	memmove(skb->data, skb->data + VLAN_HLEN, 2 * ETH_ALEN);
+ 	put_unaligned_be16(ETH_P_8021Q, skb->data + 12);
+-	put_unaligned_be16(wifi->vid, skb->data + 14);
++	put_unaligned_be16(READ_ONCE(wv->vid), skb->data + 14);
+ 	skb->dev = NULL;
+ 	ret = en75_whnat_xmit(wifi->lan, skb);
+ 	if (!ret || ret == EBUSY) {
+@@ -169,64 +176,79 @@
+ 
+ /* The public dev_queue_xmit() consumes a single skb. A qdisc can be
+  * attached between any preflight check and the core's qdisc lookup.
+- * Keep the batch private and detach each frame before handing it off.
+- * This also preserves queue selection, taps, egress hooks and exact
+- * per-frame results. Amortize dev references and atomic accounting.
++ * Keep each band's batch private and detach each frame before handing it off.
++ * Single dev_queue_xmit() call site preserves queue selection and exact results.
+  */
+ void en75_whnat_batch_flush(struct en75_ppe *ppe, struct en75_whnat_batch *batch)
+ {
+ 	struct en75_whnat *wifi = &ppe->wifi;
+-	struct net_device *dev = batch->dev;
+ 	unsigned int sent = 0, dropped = 0;
+-	struct sk_buff *skb;
++	int idx;
+ 
+-	if (!dev)
++	if (!batch->dev)
+ 		return;
+ 
+-	rcu_read_lock_bh();
+-	while ((skb = __skb_dequeue(&batch->frames))) {
+-		int rc;
++	for (idx = 0; idx < EN75_WHNAT_MAX_VIFS; idx++) {
++		struct en75_whnat_batch_slot *bs = &batch->slot[idx];
++		struct en75_whnat_vif *wv = &wifi->vifs[idx];
++		struct net_device *dev = bs->dev;
++		unsigned int s_sent = 0, s_drop = 0;
++		struct sk_buff *skb;
+ 
+-		if (unlikely(dev != rcu_dereference_bh(wifi->vif) ||
+-			     batch->vid != READ_ONCE(wifi->vid) || !netif_running(dev))) {
+-			dev_kfree_skb_any(skb);
+-			dropped++;
++		if (!dev)
+ 			continue;
++
++		rcu_read_lock_bh();
++		while ((skb = __skb_dequeue(&bs->frames))) {
++			int rc;
++
++			if (unlikely(dev != rcu_dereference_bh(wv->vif) ||
++				     bs->vid != READ_ONCE(wv->vid) || !netif_running(dev))) {
++				dev_kfree_skb_any(skb);
++				s_drop++;
++				continue;
++			}
++			/* net_xmit_eval may evaluate its argument twice. */
++			rc = dev_queue_xmit(skb);
++			if (net_xmit_eval(rc))
++				s_drop++;
++			else
++				s_sent++;
++		}
++		rcu_read_unlock_bh();
++
++		sent += s_sent;
++		dropped += s_drop;
++		if (s_sent + s_drop > 1) {
++			atomic_inc(&wifi->batches);
++			atomic_add(s_sent + s_drop, &wifi->batched);
+ 		}
+-		/* net_xmit_eval may evaluate its argument twice. */
+-		rc = dev_queue_xmit(skb);
+-		if (net_xmit_eval(rc))
+-			dropped++;
+-		else
+-			sent++;
++		bs->dev = NULL;
++		dev_put(dev);
+ 	}
+-	rcu_read_unlock_bh();
+ 
+ 	if (sent)
+ 		atomic_add(sent, &wifi->downstream);
+ 	if (dropped)
+ 		atomic_add(dropped, &wifi->dropped);
+-	if (sent + dropped > 1) {
+-		atomic_inc(&wifi->batches);
+-		atomic_add(sent + dropped, &wifi->batched);
+-	}
+-	batch->dev = NULL;
+-	dev_put(dev);
++	batch->dev = 0;
+ }
+ 
+ /* Called before the port's DSA decoder. Only QDMA0/CPU can originate a
+- * miss return. A bound packet must also belong to our exact FOE owner.
++ * miss return. Bit 0 of the internal VID selects the target AP slot in O(1).
+  */
+ bool en75_whnat_rx(struct en75_ppe *ppe, struct sk_buff *skb, u16 slot,
+ 		   u8 reason, u8 sport, int qdma, struct en75_whnat_batch *batch)
+ {
+ 	struct en75_whnat *wifi = &ppe->wifi;
+ 	bool down = reason == EN75_PPE_CRSN_HIT_BIND_FORCE_CPU;
++	struct en75_whnat_vif *wv;
+ 	struct net_device *dev;
+ 	u16 proto, vid;
++	int idx;
+ 
+ 	if ((!down && (qdma || sport || !wifi->upstream)) ||
+-	    skb_headlen(skb) < VLAN_ETH_HLEN || !READ_ONCE(wifi->vid))
++	    skb_headlen(skb) < VLAN_ETH_HLEN)
+ 		return false;
+ 	proto = get_unaligned_be16(skb->data + 12);
+ 	if (proto != ETH_P_8021Q && !(down && proto == EN75_WHNAT_ETYPE))
+@@ -235,30 +257,38 @@
+ 	if ((vid & 0xf00) != EN75_WHNAT_VID_BASE)
+ 		return false;
+ 
++	idx = vid & (EN75_WHNAT_MAX_VIFS - 1);
++	wv = &wifi->vifs[idx];
++	if (!READ_ONCE(wv->vid))
++		return false;
++
+ 	rcu_read_lock_bh();
+-	dev = rcu_dereference_bh(wifi->vif);
+-	if (!dev || !netif_running(dev) || vid != READ_ONCE(wifi->vid) ||
++	dev = rcu_dereference_bh(wv->vif);
++	if (!dev || !netif_running(dev) || vid != READ_ONCE(wv->vid) ||
+ 	    skb_headlen(skb) < VLAN_ETH_HLEN + sizeof(struct iphdr) ||
+ 	    get_unaligned_be16(skb->data + 16) != ETH_P_IP ||
+-	    (down && !en75_whnat_match_down(ppe, slot, skb->data)))
++	    (down && !en75_whnat_match_down(ppe, slot, skb->data, vid)))
+ 		goto drop;
+ 
+ 	memmove(skb->data + VLAN_HLEN, skb->data, 2 * ETH_ALEN);
+ 	skb_pull(skb, VLAN_HLEN);
+ 	skb->dev = dev;
+ 	if (down) {
+-		if (!batch->dev) {
+-			__skb_queue_head_init(&batch->frames);
++		struct en75_whnat_batch_slot *bs = &batch->slot[idx];
++
++		if (!bs->dev) {
++			__skb_queue_head_init(&bs->frames);
+ 			dev_hold(dev);
+-			batch->dev = dev;
+-			batch->vid = vid;
+-		} else if (unlikely(batch->dev != dev || batch->vid != vid)) {
++			bs->dev = dev;
++			bs->vid = vid;
++			batch->dev |= (u8)(1U << idx);
++		} else if (unlikely(bs->dev != dev || bs->vid != vid)) {
+ 			goto drop;
+ 		}
+ 		skb_reset_mac_header(skb);
+ 		skb_set_network_header(skb, ETH_HLEN);
+ 		skb->protocol = htons(ETH_P_IP);
+-		__skb_queue_tail(&batch->frames, skb);
++		__skb_queue_tail(&bs->frames, skb);
+ 	} else {
+ 		if (reason == EN75_PPE_CRSN_HIT_UNBIND_RATE_REACH ||
+ 		    reason == EN75_PPE_CRSN_HIT_UNBIND)
+@@ -285,39 +315,42 @@
+ /* All changes run under RTNL. Serialize publication with the FT callback.
+  * Wait for both CPU paths before reusing the hook or dropping the device.
+  */
+-static void en75_whnat_disable(struct en75_ppe *ppe)
++static void en75_whnat_disable_slot(struct en75_ppe *ppe, int idx)
+ {
+ 	struct en75_whnat *wifi = &ppe->wifi;
+-	struct net_device *dev = rtnl_dereference(wifi->vif);
++	struct en75_whnat_vif *wv = &wifi->vifs[idx];
++	struct net_device *dev = rtnl_dereference(wv->vif);
+ 
+ 	if (!dev)
+ 		return;
+ 	mutex_lock(&ppe->tc_lock);
+-	RCU_INIT_POINTER(wifi->vif, NULL);
+-	en75_whnat_flush(ppe);
++	RCU_INIT_POINTER(wv->vif, NULL);
++	en75_whnat_flush_slot(ppe, idx);
+ 	mutex_unlock(&ppe->tc_lock);
+ 
+ 	if (wifi->upstream)
+-		nf_unregister_net_hook(&init_net, &wifi->hook);
++		nf_unregister_net_hook(&init_net, &wv->hook);
+ 	synchronize_net();
+-	if (wifi->upstream && wifi->gro) {
+-		dev->wanted_features |= wifi->gro;
++	if (wifi->upstream && wv->gro) {
++		dev->wanted_features |= wv->gro;
+ 		netdev_update_features(dev);
+ 	}
+ 	dev_info(ppe->dev, "WHNAT off (%s)\n", dev->name);
+ 	dev_put(dev);
+ }
+ 
+-static int en75_whnat_enable(struct en75_ppe *ppe, struct net_device *dev)
++static void en75_whnat_disable_all(struct en75_ppe *ppe)
++{
++	int i;
++
++	for (i = 0; i < EN75_WHNAT_MAX_VIFS; i++)
++		en75_whnat_disable_slot(ppe, i);
++}
++
++static int en75_whnat_validate_dev(struct en75_ppe *ppe, struct net_device *dev)
+ {
+-	struct en75_whnat *wifi = &ppe->wifi;
+ 	struct net_device *master = netdev_master_upper_dev_get(dev);
+-	int err;
+ 
+-	if (rtnl_dereference(wifi->vif) == dev)
+-		return 0;
+-	if (rtnl_dereference(wifi->vif))
+-		return -EBUSY;
+ 	/* cfg80211 is provided by backports: never dereference wireless_dev. */
+ 	if (!dev->ieee80211_ptr || dev->type != ARPHRD_ETHER ||
+ 	    netdev_need_ops_lock(dev) || !netif_running(dev) ||
+@@ -325,9 +358,23 @@
+ 	    (master && (!netif_is_bridge_master(master) || br_vlan_enabled(master) ||
+ 			br_port_get_stp_state(dev) != BR_STATE_FORWARDING)))
+ 		return -EOPNOTSUPP;
++	return 0;
++}
++
++static int en75_whnat_enable_slot(struct en75_ppe *ppe, int idx,
++				  struct net_device *dev)
++{
++	struct en75_whnat *wifi = &ppe->wifi;
++	struct en75_whnat_vif *wv = &wifi->vifs[idx];
++	u16 vid;
++	int err;
++
++	err = en75_whnat_validate_dev(ppe, dev);
++	if (err)
++		return err;
+ 
+ 	if (wifi->upstream) {
+-		wifi->hook = (struct nf_hook_ops) {
++		wv->hook = (struct nf_hook_ops) {
+ 			.hook = en75_whnat_ingress,
+ 			.priv = ppe,
+ 			.dev = dev,
+@@ -335,22 +382,24 @@
+ 			.hooknum = NF_NETDEV_INGRESS,
+ 			.priority = -1,
+ 		};
+-		err = nf_register_net_hook(&init_net, &wifi->hook);
++		err = nf_register_net_hook(&init_net, &wv->hook);
+ 		if (err)
+ 			return err;
+ 
+-		wifi->gro = dev->wanted_features & EN75_GRO_FEATURES;
++		wv->gro = dev->wanted_features & EN75_GRO_FEATURES;
+ 		dev->wanted_features &= ~EN75_GRO_FEATURES;
+ 		netdev_update_features(dev);
+ 	}
+ 
+ 	dev_hold(dev);
+ 	mutex_lock(&ppe->tc_lock);
+-	WRITE_ONCE(wifi->vid, EN75_WHNAT_VID_BASE | ((wifi->vid + 1) & 0xff));
+-	rcu_assign_pointer(wifi->vif, dev);
++	wv->seq = (wv->seq + 1) & 0x7f;
++	vid = EN75_WHNAT_VID_BASE | ((u16)wv->seq << 1) | (u16)idx;
++	WRITE_ONCE(wv->vid, vid);
++	rcu_assign_pointer(wv->vif, dev);
+ 	mutex_unlock(&ppe->tc_lock);
+-	dev_info(ppe->dev, "WHNAT %s (%s)\n", dev->name,
+-		 wifi->upstream ? "down/up" : "down only");
++	dev_info(ppe->dev, "WHNAT %s slot=%d vid=0x%03x (%s)\n", dev->name,
++		 idx, vid, wifi->upstream ? "down/up" : "down only");
+ 	return 0;
+ }
+ 
+@@ -358,12 +407,19 @@
+ {
+ 	struct en75_ppe *ppe = container_of(nb, struct en75_ppe, wifi.nb);
+ 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++	int i;
+ 
+ 	if (event != NETDEV_GOING_DOWN && event != NETDEV_UNREGISTER &&
+ 	    event != NETDEV_CHANGEUPPER && event != NETDEV_CHANGEADDR)
+ 		return NOTIFY_DONE;
+-	if (dev == rtnl_dereference(ppe->wifi.vif) || dev == ppe->ports[0])
+-		en75_whnat_disable(ppe);
++	if (dev == ppe->ports[0]) {
++		en75_whnat_disable_all(ppe);
++		return NOTIFY_DONE;
++	}
++	for (i = 0; i < EN75_WHNAT_MAX_VIFS; i++) {
++		if (dev == rtnl_dereference(ppe->wifi.vifs[i].vif))
++			en75_whnat_disable_slot(ppe, i);
++	}
+ 	return NOTIFY_DONE;
+ }
+ 
+@@ -371,12 +427,23 @@
+ 			  char *buf)
+ {
+ 	struct en75_eth *eth = dev_get_drvdata(dev);
+-	struct net_device *vif;
+-	ssize_t len;
++	struct en75_whnat *wifi = &eth->ppe->wifi;
++	ssize_t len = 0;
++	int i, count = 0;
+ 
+ 	rtnl_lock();
+-	vif = rtnl_dereference(eth->ppe->wifi.vif);
+-	len = sysfs_emit(buf, "%s\n", vif ? vif->name : "0");
++	for (i = 0; i < EN75_WHNAT_MAX_VIFS; i++) {
++		struct net_device *vif = rtnl_dereference(wifi->vifs[i].vif);
++
++		if (!vif)
++			continue;
++		len += sysfs_emit_at(buf, len, "%s%s", count ? " " : "", vif->name);
++		count++;
++	}
++	if (!count)
++		len = sysfs_emit(buf, "0\n");
++	else
++		len += sysfs_emit_at(buf, len, "\n");
+ 	rtnl_unlock();
+ 	return len;
+ }
+@@ -385,27 +452,103 @@
+ 			   const char *buf, size_t count)
+ {
+ 	struct en75_eth *eth = dev_get_drvdata(dev);
+-	struct net_device *vif;
+-	char name[IFNAMSIZ];
++	struct en75_ppe *ppe = eth->ppe;
++	struct en75_whnat *wifi = &ppe->wifi;
++	struct net_device *targets[EN75_WHNAT_MAX_VIFS] = {};
++	char line[EN75_WHNAT_MAX_VIFS * IFNAMSIZ + 4];
++	char *p, *tok;
+ 	size_t len = count;
+-	int ret = 0;
++	int ntargets = 0, i, j, ret = 0;
+ 
+ 	if (!ns_capable(&init_user_ns, CAP_NET_ADMIN))
+ 		return -EPERM;
+ 	if (len && buf[len - 1] == '\n')
+ 		len--;
+-	if (!len || len >= IFNAMSIZ || memchr(buf, 0, len))
++	if (!len || len >= sizeof(line) || memchr(buf, 0, len))
+ 		return -EINVAL;
+-	memcpy(name, buf, len);
+-	name[len] = 0;
++	memcpy(line, buf, len);
++	line[len] = 0;
+ 
+ 	rtnl_lock();
+-	if (!strcmp(name, "0")) {
+-		en75_whnat_disable(eth->ppe);
+-	} else {
+-		vif = __dev_get_by_name(&init_net, name);
+-		ret = vif ? en75_whnat_enable(eth->ppe, vif) : -ENODEV;
++	if (!strcmp(line, "0")) {
++		en75_whnat_disable_all(ppe);
++		goto out;
++	}
++
++	p = line;
++	while ((tok = strsep(&p, " ,")) != NULL) {
++		struct net_device *vif;
++
++		if (!*tok)
++			continue;
++		if (ntargets >= EN75_WHNAT_MAX_VIFS || strlen(tok) >= IFNAMSIZ) {
++			ret = -EINVAL;
++			goto out;
++		}
++		vif = __dev_get_by_name(&init_net, tok);
++		if (!vif) {
++			ret = -ENODEV;
++			goto out;
++		}
++		for (i = 0; i < ntargets; i++) {
++			if (targets[i] == vif) {
++				ret = -EINVAL;
++				goto out;
++			}
++		}
++		ret = en75_whnat_validate_dev(ppe, vif);
++		if (ret)
++			goto out;
++		targets[ntargets++] = vif;
++	}
++	if (!ntargets) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	/* Disable any currently active slot not present in targets. */
++	for (i = 0; i < EN75_WHNAT_MAX_VIFS; i++) {
++		struct net_device *cur = rtnl_dereference(wifi->vifs[i].vif);
++		bool keep = false;
++
++		if (!cur)
++			continue;
++		for (j = 0; j < ntargets; j++) {
++			if (targets[j] == cur) {
++				keep = true;
++				break;
++			}
++		}
++		if (!keep)
++			en75_whnat_disable_slot(ppe, i);
++	}
++
++	/* Enable any requested target not already active. */
++	for (j = 0; j < ntargets; j++) {
++		int free_slot = -1;
++		bool present = false;
++
++		for (i = 0; i < EN75_WHNAT_MAX_VIFS; i++) {
++			struct net_device *cur = rtnl_dereference(wifi->vifs[i].vif);
++
++			if (cur == targets[j]) {
++				present = true;
++				break;
++			}
++			if (!cur && free_slot < 0)
++				free_slot = i;
++		}
++		if (present)
++			continue;
++		if (free_slot < 0) {
++			ret = -EBUSY;
++			goto out;
++		}
++		ret = en75_whnat_enable_slot(ppe, free_slot, targets[j]);
++		if (ret)
++			goto out;
+ 	}
++out:
+ 	rtnl_unlock();
+ 	return ret ? ret : count;
+ }
+@@ -437,7 +580,7 @@
+ 		return;
+ 	device_remove_file(ppe->dev, &dev_attr_whnat);
+ 	rtnl_lock();
+-	en75_whnat_disable(ppe);
++	en75_whnat_disable_all(ppe);
+ 	rtnl_unlock();
+ 	unregister_netdevice_notifier(&ppe->wifi.nb);
+ }

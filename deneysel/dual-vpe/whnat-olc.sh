@@ -1,5 +1,5 @@
 #!/bin/sh
-# Read-only. Run on the VC220 while a 5 GHz client generates routed traffic.
+# Read-only. Run on the VC220 while a Wi-Fi client generates routed traffic.
 set -eu
 fail() { echo "$*" >&2; exit 1; }
 [ "$#" = 2 ] || fail "Kullanım: sh whnat-olc.sh saniye istemci-IPv4"
@@ -20,7 +20,13 @@ control=/sys/class/net/eth0/device/whnat
 snapshot() {
     printf 'WHNAT arayüzü (0 kapalı) = '
     cat "$control"
-    awk '/^(whnat_|check_skip|bind_ok|bind_miss|active_flows)/ {print}' "$ppe/stats"
+    if [ -r /var/run/vc220-whnat.state ]; then
+        printf 'WHNAT servis durumu = %s (yeniden=%s hata=%s)\n' \
+            "$(cat /var/run/vc220-whnat.state 2>/dev/null || echo '-')" \
+            "$(cat /var/run/vc220-whnat.reconnects 2>/dev/null || echo 0)" \
+            "$(cat /var/run/vc220-whnat.last_error 2>/dev/null || echo '-')"
+    fi
+    awk '/^(whnat_|check_skip|bind_ok|bind_miss|active_flows|cache_flush)/ {print}' "$ppe/stats"
     awk -v ip="$ip" '/ BND IPv4-/ {
         split($4,a,":"); split($6,b,"->"); split(b[2],c,":")
         if ($NF=="whnat=up" && a[1]==ip) up++
@@ -29,10 +35,54 @@ snapshot() {
     awk '/(phy[01]-ap[0-9]|wlan[0-9]|wan|eth[01]):/ {
         print $1,"rx_bytes=" $2,"rx_drop=" $5,"tx_bytes=" $10,"tx_drop=" $13
     }' /proc/net/dev
-    for file in /sys/kernel/debug/ieee80211/phy*/mt76/tx_hang_reset; do
-        [ -r "$file" ] || continue
-        printf '%s ' "$file"
-        cat "$file"
+    awk '/^[[:space:]]*(NET_RX|NET_TX):/ {print "softirq", $1, "cpu0=" $2, "cpu1=" $3}' /proc/softirqs 2>/dev/null || true
+    awk '
+    function hex(s,  i, c, v) {
+        v = 0; s = tolower(s)
+        for (i = 1; i <= length(s); i++) {
+            c = index("0123456789abcdef", substr(s, i, 1)) - 1
+            if (c >= 0) v = v * 16 + c
+        }
+        return v
+    }
+    {
+        printf "softnet cpu%d processed=%d dropped=%d time_squeeze=%d rps=%d\n",
+            NR-1, hex($1), hex($2), hex($3), hex($10)
+    }' /proc/net/softnet_stat 2>/dev/null || true
+    for dev in eth0 eth1 phy0-ap0 phy1-ap0; do
+        rps="/sys/class/net/$dev/queues/rx-0/rps_cpus"
+        [ -r "$rps" ] && printf 'rps %s=%s\n' "$dev" "$(cat "$rps")"
+    done
+    if [ -r /sys/module/econet_eth/parameters/rx_defer_irqs ]; then
+        printf 'napi_defer irqs=%s ns=%s\n' \
+            "$(cat /sys/module/econet_eth/parameters/rx_defer_irqs)" \
+            "$(cat /sys/module/econet_eth/parameters/rx_defer_ns 2>/dev/null || echo 0)"
+    fi
+    for dev in eth0 eth1; do
+        bql="/sys/class/net/$dev/queues/tx-0/byte_queue_limits"
+        if [ -r "$bql/limit" ]; then
+            printf 'bql %s limit=%s min=%s inflight=%s\n' \
+                "$dev" "$(cat "$bql/limit")" "$(cat "$bql/limit_min")" "$(cat "$bql/inflight")"
+        fi
+        if [ -x /sbin/tc ]; then
+            q="$(/sbin/tc qdisc show dev "$dev" root 2>/dev/null | awk 'NR==1 {print $2}')"
+            [ -n "$q" ] && printf 'qdisc %s=%s\n' "$dev" "$q"
+        fi
+    done
+    for phy in /sys/kernel/debug/ieee80211/phy*; do
+        [ -d "$phy/mt76" ] || continue
+        name="${phy##*/}"
+        if [ -r "$phy/mt76/reset" ]; then
+            printf 'wifi_reset %s:\n' "$name"
+            cat "$phy/mt76/reset"
+        fi
+        if [ -r "$phy/mt76/tx_hang_reset" ]; then
+            printf 'wifi_tx_hang_reset %s=%s\n' "$name" "$(cat "$phy/mt76/tx_hang_reset")"
+        fi
+        if [ -r "$phy/mt76/xmit-queues" ]; then
+            printf 'wifi_xmit_queues %s:\n' "$name"
+            awk 'NR<=6 {print "  " $0}' "$phy/mt76/xmit-queues"
+        fi
     done
     dmesg | grep -Ei 'WHNAT|EN751221 PPE|Oops|Call Trace|watchdog|tx.*(hang|timeout)|mt76.*(reset|error|timeout)' | tail -15
 }

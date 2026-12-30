@@ -1,11 +1,71 @@
 #!/bin/sh
 
-if [ "$ACTION" = add ]; then
+# Apply BQL limit_min per Ethernet interface and only upgrade kernel default
+# pfifo_fast/mq qdiscs to fq_codel. Never overwrite SQM or user qdiscs.
+
+sqm_manages_dev() {
+	local dev="$1"
+	[ -r /etc/config/sqm ] || return 1
+	awk -v dev="$dev" -v sq="'" '
+		/^[[:space:]]*config[[:space:]]+/ {
+			in_q = ($2 == "queue")
+			en = 0
+			iface = ""
+			next
+		}
+		in_q && $1 == "option" && $2 == "enabled" {
+			v = $3
+			gsub("[" sq "\"]", "", v)
+			en = (v == "1")
+		}
+		in_q && $1 == "option" && $2 == "interface" {
+			v = $3
+			gsub("[" sq "\"]", "", v)
+			iface = v
+		}
+		in_q && en && iface == dev { found = 1 }
+		END { exit(found ? 0 : 1) }
+	' /etc/config/sqm 2>/dev/null
+}
+
+bql_limit_for_dev() {
+	local dev="$1" val default_val
+	case "$dev" in
+		eth0) default_val=32768 ;;
+		eth1) default_val=0 ;;
+		*) return 1 ;;
+	esac
+	val="$(uci -q get "vc220.bql.${dev}_limit_min" 2>/dev/null)"
+	case "$val" in
+		0|8192|16384|32768) echo "$val" ;;
+		*) echo "$default_val" ;;
+	esac
+}
+
+apply_qdisc_if_default() {
+	local dev="$1" root_qdisc
+	[ -x /sbin/tc ] || return 0
+	sqm_manages_dev "$dev" && return 0
+	root_qdisc="$(/sbin/tc qdisc show dev "$dev" root 2>/dev/null | awk 'NR==1 { print $2 }')"
+	case "$root_qdisc" in
+		""|pfifo_fast|mq|noqueue)
+			/sbin/tc qdisc replace dev "$dev" root fq_codel 2>/dev/null || true
+			;;
+	esac
+}
+
+if [ "$ACTION" = add ] || [ "$ACTION" = reload ]; then
 	case "$DEVICENAME" in
 		eth0|eth1)
-			[ -w "/sys/class/net/$DEVICENAME/queues/tx-0/byte_queue_limits/limit_min" ] && \
-				echo 32768 > "/sys/class/net/$DEVICENAME/queues/tx-0/byte_queue_limits/limit_min"
-			[ -x /sbin/tc ] && /sbin/tc qdisc replace dev "$DEVICENAME" root fq_codel 2>/dev/null
+			limit_path="/sys/class/net/$DEVICENAME/queues/tx-0/byte_queue_limits/limit_min"
+			if [ -w "$limit_path" ]; then
+				limit_val="$(bql_limit_for_dev "$DEVICENAME")"
+				[ -n "$limit_val" ] && echo "$limit_val" > "$limit_path" 2>/dev/null || true
+			fi
+			if [ "$ACTION" = add ]; then
+				apply_qdisc_if_default "$DEVICENAME"
+			fi
 			;;
 	esac
 fi
+exit 0

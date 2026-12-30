@@ -90,14 +90,23 @@ fi
 echo "[4/5] VC220-G3u v2 sürücü ve hedef dosyaları kopyalanıyor..."
 cp -af "$ROOT_DIR/overlay/." "$OWRT_DIR/"
 
+# DrvFS can report every copied directory and file as 0777. These modes
+# otherwise propagate to /sbin and the boot scripts in both root filesystems.
+base="$OWRT_DIR/target/linux/econet/base-files"
+find "$base" -type d -exec chmod 0755 {} +
+chmod 0644 "$base/etc/sysctl.d/99-vc220.conf"
+
 # Windows üzerinden kopyalanmış olabilecek metin betiklerinde çalıştırma ve LF izinlerini garantiye al
 for f in \
+    "$base/etc/init.d/vc220-whnat" \
+    "$base/usr/libexec/vc220-whnat-watch" \
     "$OWRT_DIR/package/kernel/ecnt-dmt-612/prepare_dmt_obj.sh" \
     "$OWRT_DIR/package/kernel/econet-ptm/files/ecnt_dsl.init" \
     "$OWRT_DIR/package/kernel/econet-ptm/files/99-vc220-wan-led" \
     "$OWRT_DIR/target/linux/econet/base-files/etc/board.d/01_leds" \
     "$OWRT_DIR/target/linux/econet/base-files/etc/board.d/02_network" \
     "$OWRT_DIR/target/linux/econet/base-files/etc/hotplug.d/ieee80211/10_fix_wifi_mac" \
+    "$OWRT_DIR/target/linux/econet/base-files/etc/hotplug.d/net/98-vc220-whnat" \
     "$OWRT_DIR/target/linux/econet/base-files/etc/hotplug.d/net/99-vc220-tuning" \
     "$OWRT_DIR/target/linux/econet/base-files/etc/rc.local" \
     "$OWRT_DIR/target/linux/econet/base-files/etc/uci-defaults/97-vc220-dsl-board" \
@@ -110,11 +119,16 @@ for f in \
 do
     [ -f "$f" ] || die "Gerekli dosya bulunamadı: $f"
     sed -i 's/\r$//' "$f"
-    chmod +x "$f"
+    chmod 0755 "$f"
 done
 
 # rpcd ucode eklentisi world-writable (0777) olursa yuklenmez; 0644 + LF garantiye al
 for f in \
+    "$base/etc/config/vc220" \
+    "$base/usr/share/luci/menu.d/luci-app-vc220.json" \
+    "$base/usr/share/rpcd/acl.d/luci-app-vc220.json" \
+    "$base/usr/share/rpcd/ucode/vc220.uc" \
+    "$base/www/luci-static/resources/view/network/vc220.js" \
     "$OWRT_DIR/target/linux/econet/base-files/usr/share/rpcd/ucode/dsl.uc"
 do
     [ -f "$f" ] || die "Gerekli dosya bulunamadı: $f"

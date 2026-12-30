@@ -4,6 +4,11 @@ Based on Cristian Papa - XR500v WHNAT protocol (GPL-2.0-only):
 https://github.com/Cris7015/openwrt/tree/d64cbd841147c84e6ab4136113bcf32e4f589cd7/target/linux/airoha/patches-6.18
 See 930-359, 930-360 and 952. Adapted to econet_eth 1db74f83 after 08.
 
+RC.3: reserve 64 bytes on QDMA0 only. Drain a private FIFO before leaving
+RX NAPI, including when budget is exhausted. Keep the kernel's per-frame
+TX policy and ownership contract even across a concurrent qdisc change.
+See also the reference driver's 930-395.
+
 diff --git a/Kbuild b/Kbuild
 index 683dcbd..ced1fe9 100644
 --- a/Kbuild
@@ -36,7 +41,7 @@ index 1187b84..7db2b82 100644
  
  error:
 diff --git a/econet_ppe.c b/econet_ppe.c
-index 52cd8bf..64b45d2 100644
+index 52cd8bf..de1f61f 100644
 --- a/econet_ppe.c
 +++ b/econet_ppe.c
 @@ -48,6 +48,7 @@ struct en75_flow_entry {
@@ -418,7 +423,7 @@ index 52cd8bf..64b45d2 100644
  			flow_block_cb_remove(block_cb, f);
  			list_del(&block_cb->driver_list);
  		}
-@@ -864,7 +1013,16 @@ DEFINE_SHOW_ATTRIBUTE(en75_ppe_regs);
+@@ -864,7 +1013,18 @@ DEFINE_SHOW_ATTRIBUTE(en75_ppe_regs);
  static int en75_ppe_stats_show(struct seq_file *m, void *v)
  {
  	struct en75_ppe *ppe = m->private;
@@ -431,12 +436,14 @@ index 52cd8bf..64b45d2 100644
 +	seq_printf(m, "whnat_completed: %d\n", atomic_read(&wifi->completed));
 +	seq_printf(m, "whnat_returned : %d\n", atomic_read(&wifi->returned));
 +	seq_printf(m, "whnat_down     : %d\n", atomic_read(&wifi->downstream));
++	seq_printf(m, "whnat_batches  : %d\n", atomic_read(&wifi->batches));
++	seq_printf(m, "whnat_batched  : %d\n", atomic_read(&wifi->batched));
 +	seq_printf(m, "whnat_fallback : %d\n", atomic_read(&wifi->fallback));
 +	seq_printf(m, "whnat_dropped  : %d\n", atomic_read(&wifi->dropped));
  	seq_printf(m, "enabled        : %d\n", ppe->enabled);
  	seq_printf(m, "wan_dp         : %u\n", ppe_wan_dp);
  	seq_printf(m, "foe_entries    : %u\n", EN75_PPE_ENTRIES);
-@@ -899,12 +1057,21 @@ static int en75_ppe_entries_show(struct seq_file *m, void *v)
+@@ -899,12 +1059,21 @@ static int en75_ppe_entries_show(struct seq_file *m, void *v)
  
  		if (ptype == EN75_FOE_PKT_IPV4_HNAPT ||
  		    ptype == EN75_FOE_PKT_IPV4_HNAT) {
@@ -459,7 +466,7 @@ index 52cd8bf..64b45d2 100644
  				   i, state_str[state],
  				   (ib1 & EN75_FOE_IB1_UDP) ? "UDP" : "TCP",
  				   &osip, e->ipv4.orig.sport,
-@@ -914,7 +1081,7 @@ static int en75_ppe_entries_show(struct seq_file *m, void *v)
+@@ -914,7 +1083,7 @@ static int en75_ppe_entries_show(struct seq_file *m, void *v)
  				   FIELD_GET(EN75_FOE_IB2_DP, e->ipv4.ib2),
  				   e->ipv4.l2.vlan1,
  				   (ib1 & EN75_FOE_IB1_BIND_PPPOE) ? e->ipv4.l2.pppoe_id : 0,
@@ -468,7 +475,7 @@ index 52cd8bf..64b45d2 100644
  		} else {
  			seq_printf(m, "[%04x] %s type=%u ib1=0x%08x dp=%lu\n",
  				   i, state_str[state], ptype, ib1,
-@@ -1024,6 +1191,9 @@ struct en75_ppe *en75_ppe_init(struct device *dev,
+@@ -1024,6 +1193,9 @@ struct en75_ppe *en75_ppe_init(struct device *dev,
  				      sizeof(*ppe->foe_check), GFP_KERNEL);
  	if (!ppe->foe_check)
  		return ERR_PTR(-ENOMEM);
@@ -479,7 +486,7 @@ index 52cd8bf..64b45d2 100644
  
  	for (i = 0; i < EN75_PPE_SW_BUCKETS; i++)
 diff --git a/econet_ppe.h b/econet_ppe.h
-index 7584275..2737331 100644
+index 7584275..8441a40 100644
 --- a/econet_ppe.h
 +++ b/econet_ppe.h
 @@ -14,6 +14,7 @@
@@ -519,7 +526,7 @@ index 7584275..2737331 100644
  static_assert(offsetof(struct en75_foe_entry, ipv4.l2.etype) == 44);
  static_assert(offsetof(struct en75_foe_entry, ipv4.l2.vlan1) == 46);
  static_assert(offsetof(struct en75_foe_entry, ipv4.l2.dmac) == 48);
-@@ -242,6 +244,35 @@ struct en75_ppe_stats {
+@@ -242,6 +244,44 @@ struct en75_ppe_stats {
  	u64 cache_flush;
  };
  
@@ -535,6 +542,13 @@ index 7584275..2737331 100644
 +	EN75_WIFI_DOWN,
 +};
 +
++/* Local to a single NAPI poll. Only the first skb takes a dev reference. */
++struct en75_whnat_batch {
++	struct sk_buff_head frames;
++	struct net_device *dev;
++	u16 vid;
++};
++
 +struct en75_whnat {
 +	struct net_device __rcu *vif;
 +	struct en75_qdma *lan;
@@ -548,6 +562,8 @@ index 7584275..2737331 100644
 +	atomic_t completed;
 +	atomic_t returned;
 +	atomic_t downstream;
++	atomic_t batches;
++	atomic_t batched;
 +	atomic_t fallback;
 +	atomic_t dropped;
 +};
@@ -555,7 +571,7 @@ index 7584275..2737331 100644
  struct en75_ppe {
  	struct device *dev;
  	void __iomem *fe_base;
-@@ -251,6 +282,8 @@ struct en75_ppe {
+@@ -251,6 +291,8 @@ struct en75_ppe {
  	struct en75_foe_entry *foe_table;
  	dma_addr_t foe_phys;
  
@@ -564,7 +580,7 @@ index 7584275..2737331 100644
  	u32 *foe_check;
  	u32 active_flows;
  	u16 flow_gen;
-@@ -272,7 +305,18 @@ struct en75_ppe *en75_ppe_init(struct device *dev,
+@@ -272,7 +314,19 @@ struct en75_ppe *en75_ppe_init(struct device *dev,
  			       struct net_device **ports);
  void en75_ppe_deinit(struct en75_ppe *ppe);
  void en75_ppe_check_skb(struct en75_ppe *ppe, struct sk_buff *skb,
@@ -574,7 +590,8 @@ index 7584275..2737331 100644
 +void en75_whnat_exit(struct en75_ppe *ppe);
 +void en75_whnat_flush(struct en75_ppe *ppe);
 +bool en75_whnat_rx(struct en75_ppe *ppe, struct sk_buff *skb, u16 slot,
-+		   u8 reason, u8 sport, int qdma);
++		   u8 reason, u8 sport, int qdma, struct en75_whnat_batch *batch);
++void en75_whnat_batch_flush(struct en75_ppe *ppe, struct en75_whnat_batch *batch);
 +bool en75_whnat_download(struct en75_ppe *ppe, const struct sk_buff *skb);
 +bool en75_whnat_lookup(struct en75_ppe *ppe, const struct en75_foe_entry *key,
 +		       enum en75_whnat_dir dir);
@@ -585,22 +602,94 @@ index 7584275..2737331 100644
  		      enum tc_setup_type type, void *type_data);
  
 diff --git a/econet_qdma.c b/econet_qdma.c
-index 4421e32..4215cfd 100644
+index 4421e32..1185988 100644
 --- a/econet_qdma.c
 +++ b/econet_qdma.c
-@@ -14,6 +14,11 @@
+@@ -12,7 +12,15 @@
+ #include <linux/module.h>
+ #include <linux/prefetch.h>
  
- #define EN75_RX_HEADROOM	32
- 
+-#define EN75_RX_HEADROOM	32
++/* Leave room for mt76 TX on LAN. PTM keeps its original RX layout. */
++#define EN75_RX_HEADROOM	64
++#define EN75_PTM_HEADROOM	32
++#define EN75_RX_ALIGN		2
++
 +/* Only change completion mode before DMA starts, never on a live ring. */
 +static bool whnat_qdma;
 +module_param(whnat_qdma, bool, 0444);
 +MODULE_PARM_DESC(whnat_qdma, "Prepare EN751221 QDMA0 for Wi-Fi uploads at probe (default off)");
-+
+ 
  static unsigned int rx_defer_irqs;
  module_param(rx_defer_irqs, uint, 0444);
- MODULE_PARM_DESC(rx_defer_irqs, "QDMA RX NAPI ertelenen donanim kesme sayisi (varsayilan 0)");
-@@ -217,9 +222,16 @@ static void en75_qdma_rx_process_one(struct en75_q_rx *q, u32 cpu_i,
+@@ -31,6 +39,9 @@ MODULE_PARM_DESC(rx_defer_ns, "QDMA RX NAPI erteleme suresi ns (varsayilan 0)");
+ #include "econet_eth.h"
+ #include "econet_ppe.h"
+ 
++static_assert(SKB_WITH_OVERHEAD(EN75_MAX_PACKET_SIZE) >=
++	      EN75_RX_HEADROOM + EN75_RX_ALIGN + 1600);
++
+ /* The non-dma part of RX packet descriptor */
+ struct en75_q_rx_ent {
+ 	void				*buf;
+@@ -50,6 +61,7 @@ struct en75_q_rx {
+ 	struct qchain_regs __iomem	*qchain_regs;
+ 	int				ndesc;
+ 	int				buf_size;
++	unsigned int			headroom;
+ 	struct napi_struct		napi;
+ 	struct page_pool		*page_pool;
+ 	struct hrtimer			kick;
+@@ -152,13 +164,14 @@ static void en75_fill_rx_queue(struct en75_q_rx *q, u32 end_i)
+ 
+ 		WARN_ON_ONCE(e->dma_addr);
+ 		e->buf = page_address(page) + offset;
+-		e->dma_addr = page_pool_get_dma_addr(page) + offset;
+-		e->dma_len = SKB_WITH_OVERHEAD(q->buf_size) - EN75_RX_HEADROOM - 2;
++		e->dma_addr = page_pool_get_dma_addr(page) + offset + q->headroom;
++		e->dma_len = SKB_WITH_OVERHEAD(q->buf_size) -
++			     q->headroom - EN75_RX_ALIGN;
+ 
+ 		WRITE_ONCE(pdesc->info, ((struct desc_info) {
+ 			.word = FIELD_PREP(DESC_INFO_PKT_LEN_MASK, e->dma_len)
+ 		}));
+-		WRITE_ONCE(pdesc->pkt_addr, e->dma_addr + EN75_RX_HEADROOM);
++		WRITE_ONCE(pdesc->pkt_addr, e->dma_addr);
+ 		for (i = 0; i < ARRAY_SIZE(pdesc->msg.raw); i++)
+ 			WRITE_ONCE(pdesc->msg.raw[i], 0);
+ 	}
+@@ -171,7 +184,8 @@ static void en75_fill_rx_queue(struct en75_q_rx *q, u32 end_i)
+ }
+ 
+ static void en75_qdma_rx_process_one(struct en75_q_rx *q, u32 cpu_i,
+-				     enum dma_data_direction dir)
++				     enum dma_data_direction dir,
++				     struct en75_whnat_batch *batch)
+ {
+ 	struct en75_q_rx_ent *e = &q->entry[cpu_i];
+ 	struct desc_info info = READ_ONCE(q->desc[cpu_i].info);
+@@ -195,16 +209,15 @@ static void en75_qdma_rx_process_one(struct en75_q_rx *q, u32 cpu_i,
+ 		goto return_page;
+ 
+ 	/* Sadece gercek paket uzunlugu (+2B RX hizalama) kadar D-cache invalidate et */
+-	dma_sync_single_for_cpu(q->qdma->dev, dma_addr + EN75_RX_HEADROOM,
+-				len + 2, dir);
+-	prefetch(e->buf + EN75_RX_HEADROOM + 2);
+-	prefetch(e->buf + EN75_RX_HEADROOM + 34);
++	dma_sync_single_for_cpu(q->qdma->dev, dma_addr, len + EN75_RX_ALIGN, dir);
++	prefetch(e->buf + q->headroom + EN75_RX_ALIGN);
++	prefetch(e->buf + q->headroom + EN75_RX_ALIGN + 32);
+ 
+ 	skb = napi_build_skb(e->buf, q->buf_size);
+ 	if (unlikely(!skb))
+ 		goto return_page;
+ 
+-	skb_reserve(skb, EN75_RX_HEADROOM + 2);
++	skb_reserve(skb, q->headroom + EN75_RX_ALIGN);
+ 	__skb_put(skb, len);
+ 	skb_mark_for_recycle(skb);
+ 	skb->ip_summed = CHECKSUM_UNNECESSARY;
+@@ -217,9 +230,16 @@ static void en75_qdma_rx_process_one(struct en75_q_rx *q, u32 cpu_i,
  			skb_set_hash(skb, jhash_1word(ppe_entry, 0) | 1U,
  				     PKT_HASH_TYPE_L4);
  
@@ -608,7 +697,7 @@ index 4421e32..4215cfd 100644
 +		if (unlikely(crsn == EN75_PPE_CRSN_HIT_BIND_FORCE_CPU ||
 +			     !get_erx_sport(&erx)) &&
 +		    en75_whnat_rx(q->qdma->eth->ppe, skb, ppe_entry, crsn,
-+				  get_erx_sport(&erx), q->qdma->id))
++				  get_erx_sport(&erx), q->qdma->id, batch))
 +			return;
 +
  		if (unlikely(crsn == EN75_PPE_CRSN_HIT_UNBIND_RATE_REACH))
@@ -618,7 +707,49 @@ index 4421e32..4215cfd 100644
  	}
  
  	sport = get_erx_sport(&erx);
-@@ -553,7 +565,7 @@ static int en75_poll_tx_complete(struct napi_struct *napi, int budget)
+@@ -236,7 +256,8 @@ return_page:
+ 	page_pool_put_full_page(q->page_pool, page, false);
+ }
+ 
+-static int en75_qdma_rx_process(struct en75_q_rx *q, int budget)
++static int en75_qdma_rx_process(struct en75_q_rx *q, int budget,
++				struct en75_whnat_batch *batch)
+ {
+ 	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
+ 	u32 hardware_i = en75_rreg(&q->qchain_regs->rx_hwi);
+@@ -250,7 +271,7 @@ static int en75_qdma_rx_process(struct en75_q_rx *q, int budget)
+ 	cpu_i = (q->cpu_i + 1) % ndesc;
+ 
+ 	for (done = 0; done < budget && cpu_i != hardware_i; done++) {
+-		en75_qdma_rx_process_one(q, cpu_i, dir);
++		en75_qdma_rx_process_one(q, cpu_i, dir, batch);
+ 		cpu_i = (cpu_i + 1) % ndesc;
+ 	}
+ 
+@@ -375,13 +396,21 @@ static int en75_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct en75_q_rx *q = container_of(napi, struct en75_q_rx, napi);
+ 	struct en75_qdma *qdma = q->qdma;
++	struct en75_whnat_batch batch = {};
+ 	int cur, done = 0;
+ 
++	if (unlikely(!budget))
++		return 0;
++
+ 	do {
+-		cur = en75_qdma_rx_process(q, budget - done);
++		cur = en75_qdma_rx_process(q, budget - done, &batch);
+ 		done += cur;
+ 	} while (cur && done < budget);
+ 
++	/* Flush on exact budget too, before relinquishing NAPI ownership. */
++	if (batch.dev)
++		en75_whnat_batch_flush(qdma->eth->ppe, &batch);
++
+ 	if (done < budget && napi_complete_done(napi, done)) {
+ 		union en75_irq_purpose purpose;
+ 		union irq_bit b;
+@@ -553,7 +582,7 @@ static int en75_poll_tx_complete(struct napi_struct *napi, int budget)
  
  		e = &q->entry[index];
  		skb = e->skb;
@@ -627,7 +758,7 @@ index 4421e32..4215cfd 100644
  			continue;
  
  		dma_unmap_single(qdma->dev, e->dma_addr, e->dma_len,
-@@ -570,6 +582,13 @@ static int en75_poll_tx_complete(struct napi_struct *napi, int budget)
+@@ -570,6 +599,13 @@ static int en75_poll_tx_complete(struct napi_struct *napi, int budget)
  		q->freelist_tail = index;
  		atomic_dec(&q->inflight);
  
@@ -641,7 +772,7 @@ index 4421e32..4215cfd 100644
  		txq = netdev_get_tx_queue(skb->dev,
  					  skb_get_queue_mapping(skb));
  		netdev_tx_completed_queue(txq, 1, skb->len);
-@@ -619,6 +638,10 @@ int en75_qdma_xmit(struct en75_qdma *qdma, struct sk_buff *skb,
+@@ -619,6 +655,10 @@ int en75_qdma_xmit(struct en75_qdma *qdma, struct sk_buff *skb,
  
  	guard(spinlock_bh)(&q->lock_bh);
  
@@ -652,7 +783,7 @@ index 4421e32..4215cfd 100644
  	index = q->freelist_head;
  	if (index == 0xffff)
  		return -EBUSY;
-@@ -631,7 +654,7 @@ int en75_qdma_xmit(struct en75_qdma *qdma, struct sk_buff *skb,
+@@ -631,7 +671,7 @@ int en75_qdma_xmit(struct en75_qdma *qdma, struct sk_buff *skb,
  	addr = dma_map_single(qdma->dev, skb->data, len, DMA_TO_DEVICE);
  	ret = dma_mapping_error(qdma->dev, addr);
  	if (unlikely(ret))
@@ -661,7 +792,7 @@ index 4421e32..4215cfd 100644
  
  	desc = &q->desc[index];
  	WRITE_ONCE(desc->pkt_addr, addr);
-@@ -647,7 +670,8 @@ int en75_qdma_xmit(struct en75_qdma *qdma, struct sk_buff *skb,
+@@ -647,7 +687,8 @@ int en75_qdma_xmit(struct en75_qdma *qdma, struct sk_buff *skb,
  	e->dma_len = len;
  	q->freelist_head = next_index;
  
@@ -671,7 +802,7 @@ index 4421e32..4215cfd 100644
  
  	dma_wmb();
  	en75_wreg((u32)next_index, &q->qchain_regs->tx_cpui);
-@@ -667,6 +691,25 @@ int en75_qdma_xmit(struct en75_qdma *qdma, struct sk_buff *skb,
+@@ -667,6 +708,25 @@ int en75_qdma_xmit(struct en75_qdma *qdma, struct sk_buff *skb,
  		EBUSY : 0;
  }
  
@@ -697,7 +828,15 @@ index 4421e32..4215cfd 100644
  /* Init functions, no locks, assumed non-concurrent */
  
  static int en75_init_rx_queue(struct en75_q_rx *q,
-@@ -1010,6 +1053,11 @@ static int en75_init_final(struct en75_qdma *qdma)
+@@ -688,6 +748,7 @@ static int en75_init_rx_queue(struct en75_q_rx *q,
+ 	dma_addr_t dma_addr;
+ 
+ 	q->buf_size = EN75_MAX_PACKET_SIZE;
++	q->headroom = qdma->id ? EN75_PTM_HEADROOM : EN75_RX_HEADROOM;
+ 	q->ndesc = ndesc;
+ 	q->qdma = qdma;
+ 	q->qchain_regs = (q == &qdma->q_rx[0]) ?
+@@ -1010,6 +1071,11 @@ static int en75_init_final(struct en75_qdma *qdma)
  	set_qregs_qcfg_payload_byte_sw(&qcfg, true);
  	set_qregs_qcfg_irq_en(&qcfg, true);
  	set_qregs_qcfg_check_done(&qcfg, true);
@@ -709,12 +848,22 @@ index 4421e32..4215cfd 100644
  	set_qregs_qcfg_tx_wb_done(&qcfg, true);
  	set_qregs_qcfg_burst_size(&qcfg, QREGS_QCFG_BURST_SIZE_128_BYTES);
  	en75_wreg(qcfg, &qdma->regs->qdma_cfg);
+@@ -1102,7 +1168,8 @@ static void en75_qdma_destroy_rxq_locked(struct en75_q_rx *q)
+ 		if (WARN_ON_ONCE(!e->dma_addr))
+ 			continue;
+ 
+-		dma_sync_single_for_cpu(q->qdma->dev, e->dma_addr, e->dma_len,
++		dma_sync_single_for_cpu(q->qdma->dev, e->dma_addr,
++					e->dma_len + EN75_RX_ALIGN,
+ 					page_pool_get_dma_dir(q->page_pool));
+ 		page_pool_put_full_page(q->page_pool, page, false);
+ 	}
 diff --git a/econet_whnat.c b/econet_whnat.c
 new file mode 100644
-index 0000000..853da8b
+index 0000000..893909e
 --- /dev/null
 +++ b/econet_whnat.c
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,443 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * EN751221 CPU/PPE handoff. Protocol based on Cristian Papa's XR500v
@@ -884,11 +1033,58 @@ index 0000000..853da8b
 +	return NF_ACCEPT;
 +}
 +
++/* The public dev_queue_xmit() consumes a single skb. A qdisc can be
++ * attached between any preflight check and the core's qdisc lookup.
++ * Keep the batch private and detach each frame before handing it off.
++ * This also preserves queue selection, taps, egress hooks and exact
++ * per-frame results. Amortize dev references and atomic accounting.
++ */
++void en75_whnat_batch_flush(struct en75_ppe *ppe, struct en75_whnat_batch *batch)
++{
++	struct en75_whnat *wifi = &ppe->wifi;
++	struct net_device *dev = batch->dev;
++	unsigned int sent = 0, dropped = 0;
++	struct sk_buff *skb;
++
++	if (!dev)
++		return;
++
++	rcu_read_lock_bh();
++	while ((skb = __skb_dequeue(&batch->frames))) {
++		int rc;
++
++		if (unlikely(dev != rcu_dereference_bh(wifi->vif) ||
++			     batch->vid != READ_ONCE(wifi->vid) || !netif_running(dev))) {
++			dev_kfree_skb_any(skb);
++			dropped++;
++			continue;
++		}
++		/* net_xmit_eval may evaluate its argument twice. */
++		rc = dev_queue_xmit(skb);
++		if (net_xmit_eval(rc))
++			dropped++;
++		else
++			sent++;
++	}
++	rcu_read_unlock_bh();
++
++	if (sent)
++		atomic_add(sent, &wifi->downstream);
++	if (dropped)
++		atomic_add(dropped, &wifi->dropped);
++	if (sent + dropped > 1) {
++		atomic_inc(&wifi->batches);
++		atomic_add(sent + dropped, &wifi->batched);
++	}
++	batch->dev = NULL;
++	dev_put(dev);
++}
++
 +/* Called before the port's DSA decoder. Only QDMA0/CPU can originate a
 + * miss return. A bound packet must also belong to our exact FOE owner.
 + */
 +bool en75_whnat_rx(struct en75_ppe *ppe, struct sk_buff *skb, u16 slot,
-+		   u8 reason, u8 sport, int qdma)
++		   u8 reason, u8 sport, int qdma, struct en75_whnat_batch *batch)
 +{
 +	struct en75_whnat *wifi = &ppe->wifi;
 +	bool down = reason == EN75_PPE_CRSN_HIT_BIND_FORCE_CPU;
@@ -917,19 +1113,18 @@ index 0000000..853da8b
 +	skb_pull(skb, VLAN_HLEN);
 +	skb->dev = dev;
 +	if (down) {
-+		int rc;
-+
++		if (!batch->dev) {
++			__skb_queue_head_init(&batch->frames);
++			dev_hold(dev);
++			batch->dev = dev;
++			batch->vid = vid;
++		} else if (unlikely(batch->dev != dev || batch->vid != vid)) {
++			goto drop;
++		}
 +		skb_reset_mac_header(skb);
 +		skb_set_network_header(skb, ETH_HLEN);
 +		skb->protocol = htons(ETH_P_IP);
-+		/* dev_queue_xmit consumes skb on every return. net_xmit_eval
-+		 * may evaluate its argument twice, so pass only the result.
-+		 */
-+		rc = dev_queue_xmit(skb);
-+		if (net_xmit_eval(rc))
-+			atomic_inc(&wifi->dropped);
-+		else
-+			atomic_inc(&wifi->downstream);
++		__skb_queue_tail(&batch->frames, skb);
 +	} else {
 +		if (reason == EN75_PPE_CRSN_HIT_UNBIND_RATE_REACH ||
 +		    reason == EN75_PPE_CRSN_HIT_UNBIND)

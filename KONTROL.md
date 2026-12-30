@@ -31,9 +31,20 @@ Kısa `c8:21` kimliği başka bir üreticiyle çakışabilir. Bu sürüm eşleş
 - Yükseltme yanlış veya okunamayan bölüm düzeninde durur. İmaj kontrolünden geçmeyen dosyanın farklı bir biçimde yazılmasına izin verilmez. Ayarları koruma istendiğinde geri yükleme hatası sessizce geçilmez.
 - Yeni kurulumda 4/WAN yerel ağdan ayrı kalır. [Bağlantı seçenekleri](README.md#wan-seçimi) için sağlayıcınızın ayarlarını kullanın.
 
-## Stok yazılım ve kurtarma
+## Stok yazılım ve ayrı kurulum aracı
 
-Bu dal OpenWrt kaynaklarını ve çevrimdışı denetimleri içerir. Stok yazılımdan geçiş aracı, hazır imajlar ve kişisel yedekler depoya eklenmez. Yükseltmeden önce cihazın kendi yedeğini alın. Slot 0'ın korunması açılış hatasında otomatik geri dönüş garantisi vermez.
+[İlk kurulum projesi](https://github.com/sarss58/vc220-g3u-v2-openwrt-kolay-kurulum/tree/36cc7cf5a04fba877c46dd5e56ef745aa1bc41b2) stok `230301` sürümünü listeliyor. Bu kaynak deposunun derleme betiği o aracı değiştirmez. [Ayrı koruma yaması](kurulum-korumasi/36cc7cf-yedek-ve-ozet.patch) yalnızca kurulum projesinin `36cc7cf` sürümüne yöneliktir. İlgili Git çalışma kopyasında önce `git apply --check <yama-dosyası>`, ardından `git apply <yama-dosyası>` ile uygulanır. Kontrol başarısızsa farklı sürüme zorla uygulamayın.
+
+Yama yedek atlamayı kaldırır. Bölüm boyutlarını kontrol eder, yedekler için SHA-256 listesi oluşturur ve kritik işlemlerden önce dosyaları tekrar okur. Yalnızca incelenen hazır imajın şu SHA-256 değerine izin verir.
+
+```text
+d48540f5cd300d5160ef497edd31930361fcbff051a37a8dd11ccc9054bf866a
+```
+
+Bu değer yerel derlemenin özeti değildir. Yerel derlemeyi hazır imajın yerine koymayın. Hazır imaj bu klasördeki yeni kaynak değişikliklerini içermez.
+
+- MASTER durumundaki yedek denetimi `mtd0…5` içindir. SLAVE durumunda ikinci yuvanın bölümleri de aranır. Bu, tüm fiziksel NAND'ın hatasız kopyalandığını kanıtlamaz. Yedeği ve bağlantı bilgilerini başka bir konumda gizli tutun.
+- SLAVE durumunda stok yuvayı eşitleme işlemi ilk yuvanın önceki içeriğini değiştirir. Çift yuva her arızada geri dönüş sağlamaz. Seriden kurtarma olanağı ve doğrulanmış yedek olmadan deneme imajını ana modeme yazmayın.
 
 ## Tekrarlanabilir testler
 
@@ -51,3 +62,5 @@ Tam derleme sonrası yerel çıktının içeriğini yeniden denetlemek için ayn
 (cd cikti && sha256sum -c SHA256SUMS)
 python3 -B tests/verify_build.py ~/openwrt-vc220-build cikti/openwrt-vc220-g3u-v2-sysupgrade.bin
 ```
+
+Ayrıca bu incelemede sabit kaynaklara 18 yama uygulandı ve 17 kabuk dosyasının söz dizimi kontrol edildi. Yayımlanan hazır imajda EOF işaretleri hariç 54 UBI bloğu doğrulandı. Bellekte yapılan 2.048 eşleme denemesi iki NAND düzeninde beklenen baytları verdi. Ağ seçimi ve yükseltme hata yolları sahte aygıtlarla, ayrı aracın yedek ve özet işlevleri yerel dosyalarla sınandı. Bu sonuçlar donanım testi yerine geçmez.

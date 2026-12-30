@@ -15,6 +15,46 @@ src="$tree/bin/targets/econet/en751221"
 base=openwrt-econet-en751221-tplink_vc220-g3u-v2
 out="$root/cikti/dual-vpe/$variant"
 name="vc220-g3u-v2-deneysel-vpe-$variant"
+kernel_dir="$tree/build_dir/target-mips_24kc_musl/linux-econet_en751221/linux-6.18.39"
+if [[ -f "$tree/package/kernel/econet-eth/patches/10-econet-eth-bql.patch" ]]; then
+    out="$root/cikti/rc3-local/$variant"
+    name="vc220-g3u-v2-rc3-local-$variant"
+    for patch in "$root"/overlay/package/kernel/econet-eth/patches/*.patch; do
+        cmp "$patch" "$tree/package/kernel/econet-eth/patches/${patch##*/}"
+    done
+    KERNEL_DIR="$kernel_dir" sh "$root/tests/test_whnat.sh"
+    sh "$root/tests/test_qdma.sh" "$(dirname "$kernel_dir")/econet-eth-2026.01.27~1db74f83"
+    python3 -B "$root/tests/test_country.py" "$tree"
+fi
+if [[ -f "$tree/target/linux/econet/base-files/etc/config/vc220" ]]; then
+    out="$root/cikti/rc4-local/$variant"
+    name="vc220-g3u-v2-rc4-local-$variant"
+    python3 -B "$root/tests/test_performance.py" "$tree"
+fi
+if [[ -f "$tree/package/kernel/econet-eth/patches/11-econet-eth-ppe-cache-and-telemetry.patch" ]]; then
+    out="$root/cikti/rc5-local/$variant"
+    name="vc220-g3u-v2-rc5-local-$variant"
+    sh "$root/tests/test_ppe_rc5.sh"
+fi
+if [[ -f "$tree/package/kernel/econet-eth/patches/12-econet-eth-rc6-rcu-whnat-and-napi-defer.patch" ]]; then
+    out="$root/cikti/rc6-local/$variant"
+    name="vc220-g3u-v2-rc6-local-$variant"
+fi
+if [[ -f "$tree/package/kernel/econet-eth/patches/14-econet-eth-recheck-bridge-on-whnat-attach.patch" && \
+      -f "$tree/package/kernel/mt76/patches/907-mt76-publish-initialized-wcid-and-serialize-mt7615-poll.patch" && \
+      -f "$tree/package/kernel/mt76/patches/908-mt7663-keep-confirmed-control-channel-on-late-update.patch" ]]; then
+    out="$root/cikti/rc6-reload/$variant"
+    name="vc220-g3u-v2-rc6-reload-$variant"
+    for patch in "$root"/overlay/package/kernel/mt76/patches/*.patch; do
+        cmp "$patch" "$tree/package/kernel/mt76/patches/${patch##*/}"
+    done
+    for patch in "$root"/overlay/target/linux/econet/patches-6.18/*.patch; do
+        cmp "$patch" "$tree/target/linux/econet/patches-6.18/${patch##*/}"
+    done
+    mt76_dirs=("$(dirname "$kernel_dir")"/mt76-*)
+    [[ ${#mt76_dirs[@]} -eq 1 && -d "${mt76_dirs[0]}" ]]
+    python3 -B "$root/tests/test_mt76_reload.py" "${mt76_dirs[0]}"
+fi
 temp=$(mktemp -d)
 trap 'rm -f "$temp/check"; rmdir "$temp"' EXIT
 cc -std=c99 -O2 -Wall -Wextra "$root/overlay/package/utils/vc220-check/src/vc220-check.c" -o "$temp/check"
@@ -34,7 +74,7 @@ cp "$img" "$out/$name-sysupgrade.bin"
 cp "$src/$base-initramfs-kernel.bin" "$out/$name-initramfs-kernel.bin"
 cp "$src/$base.manifest" "$out/$name.manifest"
 cp "$src/"{config,feeds,version}.buildinfo "$out/"
-cp "$tree/build_dir/target-mips_24kc_musl/linux-econet_en751221/linux-6.18.39/.config" "$out/kernel.config"
+cp "$kernel_dir/.config" "$out/kernel.config"
 (
     cd "$out"
     sha256sum "$name-sysupgrade.bin" "$name-initramfs-kernel.bin" "$name.manifest" \

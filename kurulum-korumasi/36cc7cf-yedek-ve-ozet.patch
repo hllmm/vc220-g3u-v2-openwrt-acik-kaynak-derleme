@@ -1,0 +1,184 @@
+--- a/tum_surumler_uartsiz/kolay_kur_uartsiz.py
++++ b/tum_surumler_uartsiz/kolay_kur_uartsiz.py
+@@ -66,11 +66,9 @@
+     if not IMAJ_PATH.is_file():
+         raise FileNotFoundError(f"Imaj dosyasi bulunamadi: {IMAJ_PATH}")
+-    want = ""
+-    if SHA256_PATH.is_file():
+-        for ln in SHA256_PATH.read_text(encoding="utf-8", errors="replace").splitlines():
+-            parts = ln.strip().split()
+-            if len(parts) >= 2 and parts[1].endswith(IMAJ_PATH.name):
+-                want = parts[0].lower()
+-                break
++    # Only the reviewed 36cc7cf release is allowed by this installer.
++    want = "d48540f5cd300d5160ef497edd31930361fcbff051a37a8dd11ccc9054bf866a"
++    lines = SHA256_PATH.read_text(encoding="utf-8").splitlines()
++    if len(lines) != 1 or lines[0].split() != [want, IMAJ_PATH.name]:
++        raise ValueError("Eksik veya geçersiz imaj özeti. Kurulum durduruldu.")
+     h = hashlib.sha256()
+     with IMAJ_PATH.open("rb") as f:
+@@ -81,5 +79,5 @@
+             h.update(buf)
+     actual = h.hexdigest().lower()
+-    if want and actual != want:
++    if actual != want:
+         raise ValueError(f"Imaj SHA256 uyusmuyor! Beklenen={want}, Bulunan={actual}")
+     return actual, IMAJ_PATH.stat().st_size
+@@ -120,4 +118,5 @@
+         self.backup_dir: pathlib.Path | None = None
+         self.backup_done = False
++        self.backup_hashes: dict[int, str] = {}
+         self.backup_progress: dict[str, int] = {}
+         self.slot0_clone_done = False
+@@ -1467,4 +1466,36 @@
+ 
+ 
++def backup_hashes(directory, indices, sizes):
++    result = {}
++    for index in indices:
++        path = directory / f"mtd{index}.bin"
++        expected = sizes.get(index, 0)
++        if expected <= 0 or path.is_symlink() or not path.is_file():
++            raise RuntimeError(f"Yedek veya bölüm boyutu eksik: {path.name}")
++        digest = hashlib.sha256()
++        size = 0
++        with path.open("rb") as source:
++            for part in iter(lambda: source.read(131072), b""):
++                size += len(part)
++                digest.update(part)
++        if size != expected:
++            raise RuntimeError(f"Yedek boyutu uyuşmuyor: {path.name}")
++        result[index] = digest.hexdigest()
++    return result
++
++
++def require_backup():
++    if not STATE.backup_done or not STATE.backup_dir or not STATE.backup_hashes:
++        raise RuntimeError("Doğrulanmış yedek zorunlu.")
++    if not set(range(6)).issubset(STATE.backup_hashes):
++        raise RuntimeError("Yedek bölümleri eksik.")
++    if STATE.boot_slot == "SLAVE":
++        if not {STATE.slot1_mtd, STATE.ubi_mtd}.issubset(STATE.backup_hashes):
++            raise RuntimeError("İkinci yuva yedeği eksik.")
++    current = backup_hashes(STATE.backup_dir, STATE.backup_hashes, STATE.mtd_sizes)
++    if current != STATE.backup_hashes:
++        raise RuntimeError("Yedek değişmiş. İşlem durduruldu.")
++
++
+ def run_step3_backup() -> None:
+     def worker() -> None:
+@@ -1473,4 +1504,5 @@
+             STATE.last_error = ""
+             STATE.backup_done = False
++            STATE.backup_hashes = {}
+             STATE.backup_progress = {}
+         try:
+@@ -1478,5 +1510,5 @@
+                 raise RuntimeError("Once Adim 2 ile modem erisimini acin.")
+             bdir = BASE_DIR / f"yedek_{time.strftime('%Y%m%d_%H%M%S')}"
+-            bdir.mkdir(parents=True, exist_ok=True)
++            bdir.mkdir(parents=True, exist_ok=False)
+             with STATE.lock:
+                 STATE.backup_dir = bdir
+@@ -1501,15 +1533,17 @@
+                 sh.close()
+ 
+-            s1 = STATE.slot1_mtd if STATE.slot1_mtd is not None else 7
+-            u1 = STATE.ubi_mtd if STATE.ubi_mtd is not None else 8
+-            required_mtds = (0, 1, 2, 3, 4, 5, s1, u1) if STATE.boot_slot == "SLAVE" else (0, 1, 2, 3, 4, 5)
+-            for idx in required_mtds:
+-                fn = bdir / f"mtd{idx}.bin"
+-                if not fn.is_file():
+-                    raise RuntimeError(f"Eksik yedek dosyasi: {fn.name}")
+-                exp_sz = STATE.mtd_sizes.get(idx, 0)
+-                got_sz = fn.stat().st_size
+-                if exp_sz and got_sz != exp_sz:
+-                    raise RuntimeError(f"{fn.name} boyutu uyusmuyor: beklenen={exp_sz}, alinan={got_sz}")
++            if STATE.boot_slot not in ("MASTER", "SLAVE") or STATE.slot0_mtd != 4:
++                raise RuntimeError("Bilinmeyen bölüm düzeni. İşlem durduruldu.")
++            s1, u1 = STATE.slot1_mtd, STATE.ubi_mtd
++            required_mtds = list(range(6))
++            if STATE.boot_slot == "SLAVE":
++                if s1 is None or u1 is None or s1 < 6 or u1 != s1 + 1:
++                    raise RuntimeError("İkinci yuva belirsiz.")
++                required_mtds.extend((s1, u1))
++            hashes = backup_hashes(bdir, required_mtds, STATE.mtd_sizes)
++            (bdir / "SHA256SUMS").write_text(
++                "".join(f"{value}  mtd{idx}.bin\n" for idx, value in hashes.items()),
++                encoding="ascii",
++            )
+             diag_text = (
+                 f"Tarih: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+@@ -1524,4 +1558,5 @@
+             (bdir / "cihaz_bilgi.txt").write_text(diag_text, encoding="utf-8")
+             with STATE.lock:
++                STATE.backup_hashes = hashes
+                 STATE.backup_done = True
+             if STATE.boot_slot == "SLAVE":
+@@ -1554,6 +1589,5 @@
+             if STATE.boot_slot != "SLAVE":
+                 raise RuntimeError("Modem zaten MASTER (Slot 0) uzerinden calisiyor; Slot 0 esitleme gerekmez.")
+-            if not STATE.backup_done or not STATE.backup_dir:
+-                raise RuntimeError("Slot 0 esitleme icin once Adim 3 tam yedeğini (mtd0..5, mtd7, mtd8) alin.")
++            require_backup()
+ 
+             s0 = STATE.slot0_mtd if STATE.slot0_mtd is not None else 4
+@@ -1648,5 +1682,5 @@
+ 
+ 
+-def run_step4_install(skip_backup: bool = False) -> None:
++def run_step4_install() -> None:
+     def worker() -> None:
+         with STATE.lock:
+@@ -1664,6 +1698,5 @@
+                     "Once Adim 3 yedegini alip 'Adim 3.5 — Slot 0 Esitle ve MASTER Yuvaya Gec' butonunu calistirin."
+                 )
+-            if not skip_backup and not STATE.backup_done:
+-                raise RuntimeError("Guvenlik geregi once Adim 3 ile modem yedeğinizi alin.")
++            require_backup()
+             sha, sz = get_image_sha256()
+             s1, u1 = _validate_slot1_target(STATE.slot1_mtd, STATE.ubi_mtd, STATE.mtd_sizes, sz)
+@@ -2021,5 +2054,4 @@
+     <div class="row" style="margin-bottom:0">
+       <button id="btn3" onclick="post('/api/step3', {})">3. Yedeği Bilgisayara Kaydet</button>
+-      <label class="chk-row"><input type="checkbox" id="skip_bak"> Zaten tam yedeğim var (yalnızca MASTER yuvada atla)</label>
+     </div>
+     <div class="bak-wrap" id="bak_wrap">
+@@ -2135,5 +2167,5 @@
+ function step2() { post('/api/step2', {iface: val('iface')}); }
+ function step3b() { post('/api/step3b', {}); }
+-function step4() { post('/api/step4', {skip_backup: document.getElementById('skip_bak').checked}); }
++function step4() { post('/api/step4', {}); }
+ 
+ function setStepUI(num, state, subText, badgeText) {
+@@ -2234,12 +2266,6 @@
+     bnet.className = 'badge' + (s.net_applied ? ' warn' : ' ok');
+   }
+-  const skipEl = document.getElementById('skip_bak');
+-  if (skipEl) {
+-    if (isSlave) skipEl.checked = false;
+-    skipEl.disabled = busy || isSlave;
+-  }
+-  const skip = skipEl ? skipEl.checked : false;
+   const isMaster = (s.boot_slot === 'MASTER');
+-  document.getElementById('btn4').disabled = busy || !s.dualboot_ok || !isMaster || (!s.backup_done && !skip);
++  document.getElementById('btn4').disabled = busy || !s.dualboot_ok || !isMaster || !s.backup_done;
+ 
+   setStepUI(1,
+@@ -2259,7 +2285,7 @@
+   );
+   setStepUI(4,
+-    s.openwrt_ready ? 'done' : ((s.dualboot_ok && isMaster && (s.backup_done || skip)) ? 'active' : ''),
++    s.openwrt_ready ? 'done' : ((s.dualboot_ok && isMaster && s.backup_done) ? 'active' : ''),
+     s.openwrt_ready ? 'Kurulum Tamamlandı!' : (s.active_job === 'wait_openwrt' ? 'LAN1 bekleniyor...' : 'Slot 1 (Dual-Boot)'),
+-    s.openwrt_ready ? 'Tamamlandı' : ((s.dualboot_ok && isMaster && (s.backup_done || skip)) ? 'Kuruluma Hazır' : 'Bekliyor')
++    s.openwrt_ready ? 'Tamamlandı' : ((s.dualboot_ok && isMaster && s.backup_done) ? 'Kuruluma Hazır' : 'Bekliyor')
+   );
+   const b3b = document.getElementById('badge3b');
+@@ -2366,5 +2392,5 @@
+             self._json({"ok": True})
+         elif path == "/api/step4":
+-            run_step4_install(bool(body.get("skip_backup", False)))
++            run_step4_install()
+             self._json({"ok": True})
+         elif path == "/api/restore_net":

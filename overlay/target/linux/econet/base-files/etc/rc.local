@@ -1,5 +1,6 @@
 #!/bin/sh
 for d in eth0 eth1; do
+	[ -d "/sys/class/net/$d" ] || continue
 	ACTION=add DEVICENAME="$d" /bin/sh /etc/hotplug.d/net/99-vc220-tuning
 done
 exit 0

@@ -1,0 +1,44 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] watchdog: airoha: add EcoNet EN751221 Timer5 WDT support
+
+EN751221 uses the exact same Timer5 watchdog register layout at 0x1fbf0100
+and bus_clk/2 (112.5 MHz at 225 MHz bus clock) tick rate as Airoha EN7581.
+Also load WDT_TIMER_LOAD_VALUE before enabling WDT_ENABLE in airoha_wdt_start()
+and pulse WDT_RLD so the counter never arms with a stale value.
+
+--- a/drivers/watchdog/Kconfig
++++ b/drivers/watchdog/Kconfig
+@@ -422,7 +422,7 @@
+ 
+ config AIROHA_WATCHDOG
+ 	tristate "Airoha EN7581 Watchdog"
+-	depends on ARCH_AIROHA || COMPILE_TEST
++	depends on ARCH_AIROHA || ECONET || COMPILE_TEST
+ 	select WATCHDOG_CORE
+ 	help
+ 	  Watchdog timer embedded into Airoha SoC. This will reboot your
+--- a/drivers/watchdog/airoha_wdt.c
++++ b/drivers/watchdog/airoha_wdt.c
+@@ -56,11 +56,12 @@ static int airoha_wdt_start(struct watch
+ 	struct airoha_wdt_desc *airoha_wdt = watchdog_get_drvdata(wdog_dev);
+ 	u32 val;
+ 
++	val = wdog_dev->timeout * airoha_wdt->wdt_freq;
++	writel(val, airoha_wdt->base + WDT_TIMER_LOAD_VALUE);
+ 	val = readl(airoha_wdt->base + TIMER_CTRL);
+ 	val |= (WDT_TIMER_ENABLE | WDT_ENABLE | WDT_TIMER_INTERRUPT);
+ 	writel(val, airoha_wdt->base + TIMER_CTRL);
+-	val = wdog_dev->timeout * airoha_wdt->wdt_freq;
+-	writel(val, airoha_wdt->base + WDT_TIMER_LOAD_VALUE);
++	writel(WDT_RLD, airoha_wdt->base + WDT_RELOAD);
+ 
+ 	return 0;
+ }
+@@ -192,6 +193,7 @@ static int airoha_wdt_resume(struct devi
+ 
+ static const struct of_device_id airoha_wdt_of_match[] = {
+ 	{ .compatible = "airoha,en7581-wdt", },
++	{ .compatible = "econet,en751221-wdt", },
+ 	{ },
+ };
+ 

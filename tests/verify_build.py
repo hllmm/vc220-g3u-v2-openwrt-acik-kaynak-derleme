@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Check a local VC220 build offline using OpenWrt's own unsquashfs4."""
 import argparse
+import json
 from pathlib import Path
 import subprocess as sp
-import lzma, re, struct, hashlib, sys, tempfile, zlib
+import lzma, re, stat, struct, hashlib, sys, tempfile, zlib
 if not __debug__:
     sys.exit("Run without -O to enable checks")
 args = argparse.ArgumentParser(description=__doc__)
@@ -31,8 +32,12 @@ if opts.dual_vpe:
     kdir = ow/'build_dir/target-mips_24kc_musl/linux-econet_en751221/linux-6.18.39'
     flags = set((kdir/'.config').read_text().splitlines())
     for flag in ('SMP', 'MIPS_MT', 'MIPS_MT_SMP', 'CPU_MIPSR2_IRQ_EI',
-                 'GENERIC_IRQ_IPI', 'SCHED_SMT', 'RPS', 'XPS'):
+                 'GENERIC_IRQ_IPI', 'SCHED_SMT', 'RPS', 'XPS',
+                 'AIROHA_WATCHDOG', 'SOFTLOCKUP_DETECTOR',
+                 'HARDLOCKUP_DETECTOR', 'DETECT_HUNG_TASK',
+                 'WQ_WATCHDOG', 'PSTORE', 'PSTORE_RAM', 'PSTORE_CONSOLE'):
         assert 'CONFIG_'+flag+'=y' in flags, flag
+    assert 'CONFIG_SOFT_WATCHDOG=y' not in flags, 'softdog should not steal watchdog0'
     assert 'CONFIG_NR_CPUS=2' in flags
     symbols = {line.split()[-1] for line in
                sp.check_output(['nm', kdir/'vmlinux'], text=True).splitlines() if line}
@@ -55,7 +60,9 @@ if opts.dual_vpe:
     assert not re.search(r'\b(nosmp|maxcpus=1|nr_cpus=1)\b', dts)
     for device in ('econet,en751221-dmt', 'econet,en751221-ptm'):
         assert (device in dts) == (not opts.fiber), device
-    print('Dual VPE: kernel config, SMP and VEIC symbols, appended DTB and IPI map OK')
+    for node_compat in ('econet,en751221-wdt', 'ramoops'):
+        assert node_compat in dts, node_compat
+    print('Dual VPE: kernel config, SMP/VEIC/WDT/pstore, appended DTB and IPI map OK')
 def unpack_linux(raw):
     for f in re.finditer(b'\xfd7zXZ\x00', raw):
         try:
@@ -67,12 +74,13 @@ def unpack_linux(raw):
             return result
     raise ValueError('compressed kernel not found')
 
-def cpio_files(buf):
+def cpio_files(buf, check_modes=False):
     # OpenWrt embeds an uncompressed newc archive in the XZ kernel.
     pos = re.search(rb'070701[0-9A-Fa-f]{104}', buf).start()
     files = {}
     while True:
         assert buf[pos:pos+6] == b'070701', pos
+        mode = int(buf[pos+14:pos+22], 16)
         size = int(buf[pos+54:pos+62], 16)
         n = int(buf[pos+94:pos+102], 16)
         pos += 110
@@ -80,6 +88,12 @@ def cpio_files(buf):
         name = buf[pos:pos+n-1].decode().removeprefix('./')
         if name == 'TRAILER!!!':
             return files
+        if check_modes and name.split('/')[0] in ('etc', 'sbin', 'usr', 'www'):
+            if stat.S_ISREG(mode) or stat.S_ISDIR(mode):
+                assert not mode & stat.S_IWOTH, f'RAM: world-writable {name}'
+            if name in ('etc/init.d/vc220-whnat', 'usr/libexec/vc220-whnat-watch',
+                        'etc/hotplug.d/net/98-vc220-whnat', 'etc/hotplug.d/net/99-vc220-tuning'):
+                assert stat.S_IMODE(mode) == 0o755, name
         pos = (pos+n+3) & ~3
         assert pos+size <= len(buf)
         files[name] = buf[pos:pos+size]
@@ -142,6 +156,69 @@ with tempfile.TemporaryDirectory() as temp:
         assert extract('-cat',p)==(ow/'target/linux/econet/base-files'/p).read_bytes(),p
     assert b'network.@globals[0].packet_steering=2' in extract('-cat',defaults)
     whnat = (ow/'package/kernel/econet-eth/patches/09-econet-eth-whnat.patch').is_file()
+    rc3 = (ow/'package/kernel/econet-eth/patches/10-econet-eth-bql.patch').is_file()
+    if rc3:
+        assert whnat
+        listing = extract('-ll').decode().splitlines()
+        for line in listing:
+            if re.search(r'\bsquashfs-root/(etc|sbin|usr|www)(/|$)', line) and line[0] in 'd-':
+                assert line[8] != 'w', f'SquashFS: world-writable {line}'
+        assert any(line.startswith('-rwxr-xr-x') and line.endswith('/sbin/vc220-wan')
+                   for line in listing)
+        if opts.dual_vpe:
+            assert {'CONFIG_DQL=y', 'CONFIG_BQL=y'} <= flags
+        network = extract('-cat', 'etc/board.d/02_network')
+        case = network.split(b'tplink,vc220-g3u-v2)', 1)[1].split(b';;', 1)[0]
+        assert network.count(b'ucidef_set_country ') == 1
+        assert b'ucidef_set_country "TR"\n' in case
+        wifi = extract('-cat', 'lib/wifi/mac80211.uc')
+        assert b'board.wlan.defaults.country' in wifi and b'if (radio_exists(' in wifi
+        assert b'ucidef_set_country()' in extract('-cat', 'lib/functions/uci-defaults.sh')
+        print('VC220 board country TR and existing radio check OK')
+    base = ow/'target/linux/econet/base-files'
+    rc4 = (base/'etc/config/vc220').is_file()
+    rc5 = (ow/'package/kernel/econet-eth/patches/11-econet-eth-ppe-cache-and-telemetry.patch').is_file()
+    rc6 = (ow/'package/kernel/econet-eth/patches/12-econet-eth-rc6-rcu-whnat-and-napi-defer.patch').is_file()
+    rc6_dual = (ow/'package/kernel/econet-eth/patches/13-econet-eth-rc6-dual-band-whnat.patch').is_file()
+    rc6_reload = (ow/'package/kernel/mt76/patches/908-mt7663-keep-confirmed-control-channel-on-late-update.patch').is_file()
+    if rc4:
+        assert rc3
+        init = 'etc/init.d/vc220-whnat'
+        watch = 'usr/libexec/vc220-whnat-watch'
+        hotplug = 'etc/hotplug.d/net/98-vc220-whnat'
+        tuning = 'etc/hotplug.d/net/99-vc220-tuning'
+        menu = 'usr/share/luci/menu.d/luci-app-vc220.json'
+        acl = 'usr/share/rpcd/acl.d/luci-app-vc220.json'
+        performance = ['etc/config/vc220', init, watch, menu, acl,
+                       'usr/share/rpcd/ucode/vc220.uc',
+                       'www/luci-static/resources/view/network/vc220.js',
+                       'etc/uci-defaults/99-vc220-ppe-fw4']
+        exec_files = {init, watch, 'etc/uci-defaults/99-vc220-ppe-fw4'}
+        if rc5:
+            performance.extend([hotplug, tuning])
+            exec_files.update([hotplug, tuning])
+        if (base/'etc/sysctl.d/99-vc220.conf').is_file():
+            performance.append('etc/sysctl.d/99-vc220.conf')
+        for name in performance:
+            assert name in files and extract('-cat', name) == (base/name).read_bytes(), name
+            mode = '-rwxr-xr-x' if name in exec_files else '-rw-r--r--'
+            assert any(line.startswith(mode) and line.endswith('/'+name) for line in listing), name
+        links = ('etc/rc.d/S99vc220-whnat', 'etc/rc.d/K10vc220-whnat')
+        for name in links:
+            assert any(line.endswith('/'+name+' -> ../init.d/vc220-whnat') for line in listing), name
+        config = extract('-cat', 'etc/config/vc220').split()
+        expected_cfg = b"config performance 'whnat' option enabled '0' option interface 'phy1-ap0'".split()
+        if rc5:
+            expected_cfg += b"config tuning 'bql' option eth0_limit_min '32768' option eth1_limit_min '0'".split()
+        assert config == expected_cfg, config
+        page = json.loads(extract('-cat', menu))['admin/network/performance']
+        assert page['action'] == {'type':'view', 'path':'network/vc220'}
+        assert page['depends']['acl'] == ['luci-app-vc220']
+        assert json.loads(extract('-cat', acl)) == {'luci-app-vc220': {
+            'description':'VC220 performance and WHNAT',
+            'read':{'ubus':{'vc220':['status']}, 'uci':['vc220']},
+            'write':{'uci':['vc220']}}}
+        print('WHNAT default off, procd startup, LuCI view, rpcd status and ACL OK')
     eth_module = 'lib/modules/6.18.39/econet-eth.ko'
     if whnat:
         ethernet = extract('-cat', eth_module)
@@ -153,10 +230,32 @@ with tempfile.TemporaryDirectory() as temp:
         calls = re.findall(r'\bR_MIPS_26\s+\w+\s+__dev_queue_xmit\b', reloc)
         assert len(calls) == 1, f'expected one Wi-Fi TX call site, got {len(calls)}'
         print('MIPS econet-eth.ko: single Wi-Fi TX call site OK')
+        if rc3:
+            assert b'whnat_batches ' in ethernet and b'whnat_batched ' in ethernet
+            # One helper, possibly inlined in both the poll and shutdown path.
+            calls = re.findall(r'\bR_MIPS_26\s+\w+\s+dql_completed\b', reloc)
+            assert 1 <= len(calls) <= 2, f'BQL completion sites: {len(calls)}'
+            print(f'NAPI batch counters and BQL completion sites ({len(calls)}) OK')
         for marker in (b'whnat_down ', b'whnat_handed ', b'whnat_completed:',
                        b'whnat=up', b'whnat=down', b'parmtype=whnat_qdma:bool',
                        b'check_skip '):
             assert marker in ethernet, marker
+        if rc5:
+            for marker in (b'whnat_lock_contended:', b'cache_flush_timeout ',
+                           b'cache_flush_batched ', b'cache_flush_ns_total:',
+                           b'cache_flush_ns_max  :'):
+                assert marker in ethernet, marker
+            print('RC.5 PPE cache flush telemetry and WHNAT lock contention markers OK')
+        if rc6:
+            assert b'whnat_rcu      : 1' in ethernet
+            print('RC.6 RCU lockless WHNAT verification marker OK')
+        if rc6_dual:
+            assert b'slot=%d vid=0x%03x' in ethernet
+            print('RC.6 dual-band simultaneous WHNAT marker OK')
+        if rc6_reload:
+            mt7615_common = extract('-cat', 'lib/modules/6.18.39/mt7615-common.ko')
+            assert b'MT7663: delayed channel update, using channel %u' in mt7615_common
+            print('RC.6 reload MT7663 channel guard and sysctl markers OK')
         autoload = extract('-cat', 'etc/modules.d/90-econet-eth').strip()
         assert autoload == b'econet-eth ppe_enable=1', autoload
         assert b'whnat' not in extract('-cat', 'etc/uci-defaults/99-vc220-ppe-fw4')
@@ -171,10 +270,24 @@ with tempfile.TemporaryDirectory() as temp:
         assert opts.dual_vpe and image.endswith(dtb)
         ram_kernel = unpack_linux(image)
         assert b'en751221_init_secondary' in ram_kernel and b'econet_cpu_dispatch1' in ram_kernel
-        ram = cpio_files(ram_kernel)
+        ram = cpio_files(ram_kernel, check_modes=rc3)
         assert 'init' in ram
+        if rc4:
+            for name in performance:
+                assert ram[name] == (base/name).read_bytes(), name
+            for name in links:
+                # Linux gen_init_cpio includes the target's terminating NUL.
+                assert ram[name] == b'../init.d/vc220-whnat\0', name
+            print('RAM image: WHNAT service, disabled defaults and performance UI match SquashFS')
         if whnat:
             assert ram[eth_module] == ethernet, 'WHNAT module differs in RAM image'
+        if rc6_reload:
+            for mod_name in ('lib/modules/6.18.39/mt76.ko', 'lib/modules/6.18.39/mt7615-common.ko'):
+                assert ram[mod_name] == extract('-cat', mod_name), f'{mod_name} differs in RAM image'
+        if rc3:
+            for name in ('lib/wifi/mac80211.uc', 'lib/functions/uci-defaults.sh',
+                         'etc/modules.d/90-econet-eth', 'etc/uci-defaults/99-vc220-ppe-fw4'):
+                assert ram[name] == extract('-cat', name), name
         for name in ('sbin/vc220-check','sbin/vc220-wan','etc/board.d/02_network',defaults):
             assert ram[name] == extract('-cat',name), name
         for mod in ('econet-eth','mt7603e','mt7615e','ecnt_dmt_612','econet_ptm'):

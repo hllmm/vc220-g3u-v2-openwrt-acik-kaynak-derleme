@@ -1,0 +1,266 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+STOP=10
+USE_PROCD=1
+
+control=/sys/class/net/eth0/device/whnat
+target=/var/run/vc220-whnat.target
+state=/var/run/vc220-whnat.state
+last_error=/var/run/vc220-whnat.last_error
+reconnects=/var/run/vc220-whnat.reconnects
+failures=/var/run/vc220-whnat.failures
+backoff=/var/run/vc220-whnat.backoff
+seen=/var/run/vc220-whnat.seen
+
+MAX_FAILURES=5
+
+extra_command "retry" "Restore the selected AP after a Wi-Fi restart"
+
+service_triggers() {
+	procd_add_reload_trigger vc220 firewall sqm wireless network
+}
+
+set_state() {
+	echo "$1" > "$state"
+}
+
+set_error() {
+	echo "$1" > "$last_error"
+}
+
+read_int() {
+	local val
+	read -r val < "$1" 2>/dev/null || val=0
+	case "$val" in
+		''|*[!0-9]*) echo 0 ;;
+		*) echo "$val" ;;
+	esac
+}
+
+inc_file() {
+	local n
+	n="$(read_int "$1")"
+	echo "$((n + 1))" > "$1"
+}
+
+apply_bql() {
+	local d
+	[ -r /etc/hotplug.d/net/99-vc220-tuning ] || return 0
+	for d in eth0 eth1; do
+		[ -d "/sys/class/net/$d" ] || continue
+		ACTION=reload DEVICENAME="$d" /bin/sh /etc/hotplug.d/net/99-vc220-tuning
+	done
+}
+
+disable_whnat() {
+	local current
+	[ -e "$control" ] || return 0
+	read -r current < "$control" || return 1
+	[ "$current" = 0 ] && return 0
+	echo 0 > "$control" && read -r current < "$control" && [ "$current" = 0 ]
+}
+
+deactivate() {
+	rm -f "$target" "$seen"
+	echo 0 > "$failures"
+	echo 0 > "$backoff"
+	if disable_whnat; then
+		set_state "$1"
+		if [ -n "${2:-}" ]; then
+			set_error "$2"
+		fi
+	else
+		set_state error
+		set_error disable_failed
+	fi
+}
+
+check_sqm() {
+	local enabled
+	config_get_bool enabled "$1" enabled 0
+	[ "$enabled" = 1 ] && sqm_active=1
+	return 0
+}
+
+is_sqm_active() {
+	local sqm_active=0
+	[ -f /etc/config/sqm ] || return 1
+	config_load sqm || return 2
+	config_foreach check_sqm queue
+	[ "$sqm_active" = 1 ]
+}
+
+is_hw_offload_ready() {
+	[ "$(uci -q get 'firewall.@defaults[0].flow_offloading')" = 1 ] &&
+	[ "$(uci -q get 'firewall.@defaults[0].flow_offloading_hw')" = 1 ]
+}
+
+matches_target() {
+	local cur="$1" want="$2"
+	[ "$cur" = "$want" ] && return 0
+	case "$want" in
+		"phy1-ap0 phy0-ap0") [ "$cur" = "phy0-ap0 phy1-ap0" ] && return 0 ;;
+	esac
+	return 1
+}
+
+record_hard_failure() {
+	local st="$1" err="$2" count
+	set_error "$err"
+	inc_file "$failures"
+	count="$(read_int "$failures")"
+	if [ "$count" -ge "$MAX_FAILURES" ]; then
+		disable_whnat || true
+		echo 0 > "$backoff"
+		set_state fallback
+		set_error "max_retries:$err"
+	else
+		set_state "$st"
+	fi
+}
+
+retry() {
+	local want ap current vlan_filt sqm_rc
+	# rc.common serializes this command with start, reload and stop via procd.
+	if [ ! -r "$target" ]; then
+		return 0
+	fi
+	read -r want < "$target" 2>/dev/null || return 0
+	case "$want" in
+		phy0-ap0|phy1-ap0|"phy1-ap0 phy0-ap0") ;;
+		*) return 1 ;;
+	esac
+
+	# Do not keep hammering after circuit-breaker fallback until reload/restart.
+	if [ "$(cat "$state" 2>/dev/null)" = fallback ]; then
+		return 0
+	fi
+
+	# Re-verify SQM and firewall hardware offload before every attempt.
+	sqm_rc=0
+	is_sqm_active || sqm_rc=$?
+	if [ "$sqm_rc" = 0 ]; then
+		disable_whnat || true
+		set_state sqm
+		set_error sqm_active
+		return 0
+	elif [ "$sqm_rc" = 2 ]; then
+		record_hard_failure error sqm_config_error
+		return 0
+	fi
+
+	if ! is_hw_offload_ready; then
+		disable_whnat || true
+		set_state firewall
+		set_error hw_offload_off
+		return 0
+	fi
+
+	if [ ! -e "$control" ]; then
+		set_state driver
+		set_error driver_missing
+		return 0
+	fi
+
+	# Verify bridge VLAN filtering on every target AP before accepting active or enabling.
+	for ap in $want; do
+		vlan_filt="$(cat "/sys/class/net/$ap/master/bridge/vlan_filtering" 2>/dev/null)"
+		if [ "$vlan_filt" = 1 ]; then
+			disable_whnat || true
+			record_hard_failure vlan bridge_vlan_filtering
+			return 0
+		fi
+	done
+
+	if read -r current < "$control" && matches_target "$current" "$want"; then
+		echo 0 > "$failures"
+		echo 0 > "$backoff"
+		set_state active
+		if [ ! -f "$seen" ]; then
+			echo 1 > "$seen"
+		fi
+		return 0
+	fi
+
+	for ap in $want; do
+		if [ "$(cat "/sys/class/net/$ap/brport/state" 2>/dev/null)" != 3 ]; then
+			if ! disable_whnat; then
+				record_hard_failure error disable_failed
+				return 0
+			fi
+			set_state waiting
+			set_error brport_not_forwarding
+			return 0
+		fi
+		if ! iw dev "$ap" info 2>/dev/null | grep -q '^[[:space:]]*type AP$'; then
+			if ! disable_whnat; then
+				record_hard_failure error disable_failed
+				return 0
+			fi
+			set_state waiting
+			set_error not_ap_mode
+			return 0
+		fi
+	done
+
+	if echo "$want" > "$control" && read -r current < "$control" && matches_target "$current" "$want"; then
+		if [ -f "$seen" ]; then
+			inc_file "$reconnects"
+		fi
+		echo 1 > "$seen"
+		echo 0 > "$failures"
+		echo 0 > "$backoff"
+		set_state active
+	else
+		record_hard_failure rejected driver_rejected
+	fi
+}
+
+start_service() {
+	local raw want old_want sqm_rc=0
+	[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = tplink,vc220-g3u-v2 ] || return 0
+	apply_bql
+	if [ "$(uci -q get vc220.whnat.enabled)" != 1 ]; then
+		deactivate disabled
+		return
+	fi
+	raw="$(uci -q get vc220.whnat.interface)"
+	case "$raw" in
+		phy0-ap0|phy1-ap0) want="$raw" ;;
+		both) want="phy1-ap0 phy0-ap0" ;;
+		*) deactivate invalid invalid_interface; return ;;
+	esac
+	is_sqm_active || sqm_rc=$?
+	if [ "$sqm_rc" = 0 ]; then
+		deactivate sqm sqm_active
+		return
+	elif [ "$sqm_rc" = 2 ]; then
+		deactivate error sqm_config_error
+		return
+	fi
+	if ! is_hw_offload_ready; then
+		deactivate firewall hw_offload_off
+		return
+	fi
+	# Explicit start/reload resets circuit-breaker state; preserve seen flag on same target.
+	old_want=""
+	if [ -r "$target" ]; then
+		read -r old_want < "$target" || old_want=""
+	fi
+	[ "$old_want" = "$want" ] || rm -f "$seen"
+	echo 0 > "$failures"
+	echo 0 > "$backoff"
+	[ -f "$reconnects" ] || echo 0 > "$reconnects"
+	set_state waiting
+	echo "$want" > "$target" || { deactivate error target_write_failed; return; }
+	retry
+	procd_open_instance
+	procd_set_param command /usr/libexec/vc220-whnat-watch "$want"
+	procd_set_param respawn
+	procd_close_instance
+}
+
+stop_service() {
+	deactivate stopped
+}

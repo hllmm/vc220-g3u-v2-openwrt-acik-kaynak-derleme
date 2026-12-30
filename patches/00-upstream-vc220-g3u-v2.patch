@@ -24,22 +24,23 @@ index d880b9c..952e7fd 100644
    NOSTDINC_FLAGS += -DCONFIG_NL80211_TESTMODE
    PKG_MAKE_FLAGS += CONFIG_NL80211_TESTMODE=y
 diff --git a/target/linux/econet/base-files/etc/board.d/02_network b/target/linux/econet/base-files/etc/board.d/02_network
-index 748154e..5974d97 100644
+index 748154e..b492bf3 100644
 --- a/target/linux/econet/base-files/etc/board.d/02_network
 +++ b/target/linux/econet/base-files/etc/board.d/02_network
-@@ -7,6 +7,11 @@ econet_setup_interfaces()
+@@ -7,6 +7,12 @@ econet_setup_interfaces()
  	local board="$1"
  
  	case "$board" in
 +	tplink,vc220-g3u-v2)
 +		ucidef_set_interface_lan "lan1 lan2 lan3"
++		ucidef_set_country "TR"
 +		ucidef_set_interface_wan "eth1.35" "pppoe"
 +		ucidef_add_vdsl_modem "a" "av" "ptm"
 +		;;
  	*)
  		# econet lacks DSA support now
  		ucidef_set_interface_lan "eth0"
-@@ -26,6 +31,14 @@ econet_setup_macs()
+@@ -26,6 +32,14 @@ econet_setup_macs()
  		wan_mac="$(get_mac_gs3101)"
  		[ -n "$wan_mac" ] && lan_mac="$(macaddr_add $wan_mac 1)"
  		;;
@@ -527,22 +528,34 @@ diff --git a/target/linux/econet/en751221/config-6.18 b/target/linux/econet/en75
 index ae5449d..c8fd3cf 100644
 --- a/target/linux/econet/en751221/config-6.18
 +++ b/target/linux/econet/en751221/config-6.18
-@@ -82,7 +82,13 @@ CONFIG_HAS_DMA=y
+@@ -82,7 +82,24 @@ CONFIG_HAS_DMA=y
  CONFIG_HAS_IOMEM=y
  CONFIG_HAS_IOPORT=y
  CONFIG_HAS_IOPORT_MAP=y
 -CONFIG_HZ_PERIODIC=y
 +# CONFIG_HZ_PERIODIC is not set
 +CONFIG_NO_HZ_IDLE=y
++CONFIG_AIROHA_WATCHDOG=y
 +CONFIG_SOFTLOCKUP_DETECTOR=y
 +CONFIG_BOOTPARAM_SOFTLOCKUP_PANIC=y
++CONFIG_HARDLOCKUP_DETECTOR=y
++CONFIG_HARDLOCKUP_DETECTOR_BUDDY=y
++CONFIG_BOOTPARAM_HARDLOCKUP_PANIC=y
++CONFIG_DETECT_HUNG_TASK=y
++CONFIG_DEFAULT_HUNG_TASK_TIMEOUT=60
++CONFIG_BOOTPARAM_HUNG_TASK_PANIC=y
++CONFIG_DETECT_HUNG_TASK_BLOCKER=y
 +CONFIG_WQ_WATCHDOG=y
-+CONFIG_SOFT_WATCHDOG=y
++CONFIG_PSTORE=y
++CONFIG_PSTORE_CONSOLE=y
++CONFIG_PSTORE_PMSG=y
++CONFIG_PSTORE_RAM=y
++# CONFIG_SOFT_WATCHDOG is not set
 +CONFIG_WATCHDOG_CORE=y
  CONFIG_INITRAMFS_SOURCE=""
  CONFIG_IRQCHIP=y
  CONFIG_IRQ_DOMAIN=y
-@@ -123,7 +129,22 @@ CONFIG_NEED_SRCU_NMI_SAFE=y
+@@ -123,7 +140,22 @@ CONFIG_NEED_SRCU_NMI_SAFE=y
  CONFIG_NET_EGRESS=y
  CONFIG_NET_FLOW_LIMIT=y
  CONFIG_NET_INGRESS=y

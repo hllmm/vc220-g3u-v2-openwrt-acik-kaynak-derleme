@@ -1,5 +1,32 @@
 # VC220-G3u v2 üzerinde deneysel WHNAT
 
+## RC.5 / RC.6 yenilikleri (RCU + Çift Bant)
+
+[RC.6](../../cikti/rc6-local/README.md) ile LuCI’de **Ağ → Performans** üzerinden tek bant (`phy1-ap0` veya `phy0-ap0`) ya da **eş zamanlı çift bant (`both` → `phy1-ap0 phy0-ap0`)** seçilebilir. WHNAT kapalı (`whnat=0`, `whnat_qdma=0`) başlar.
+
+- `11-econet-eth-ppe-cache-and-telemetry.patch`: Toplu WHNAT akış temizliğinde birleştirilmiş tek PPE cache clear (`cache_flush_batched`), zaman aşımı sayacı (`cache_flush_timeout`), süre ölçümü (`cache_flush_ns_*`) ve kilit çakışma sayacı ekler.
+- `12-econet-eth-rc6-rcu-whnat-and-napi-defer.patch`: İndirme sahiplik doğrulamasını (`en75_whnat_match_down`) RCU ile kilitsiz yapar (`whnat_rcu : 1`) ve `rx_defer_irqs`/`rx_defer_ns` parametrelerini canlı yazılabilir (`0644`, varsayılan `0/0`) hâle getirir.
+- `13-econet-eth-rc6-dual-band-whnat.patch`: İç VID’nin 0. biti (`0xe00..0xeff`) ile 2 bağımsız WHNAT yuvasını eş zamanlı yönetir; sysfs’ye `echo "phy1-ap0 phy0-ap0" > /sys/class/net/eth0/device/whnat` ile yazılabilir.
+- Canlı VC220-G3u v2 testinde (~101 Mbit/s 5 GHz, CacheFly) RCU WHNAT toplam CPU’yu **%59,4 → %50,1 (-%15,7 göreli)**, CPU1 SoftIRQ yükünü **%24,9 → %6,4**, yük altındaki `1.1.1.1` pingini **7,74 ms → 6,85 ms** düzeyine düşürdü (`whnat_dropped=0`, `whnat_lock_contended=0`). Çift bant (`whnat_enabled=2`) canlı aktarım, tek bant geçişi ve 10× hızlı aç/kapa döngüsü hatasız geçti.
+- Uzun süreli canlı yük testinde (`phy1-ap0`, 3 eş zamanlı 5 GHz istemci) RCU WHNAT **39 dk 26 sn** boyunca **29,72 GB** ve **`19.614.590` hızlandırılmış paket** (ort. `4,74` paket/batch) işledi; `whnat_dropped=0`, `whnat_lock_contended=0`, `cache_flush_timeout=0`, 0 kopma ve 0 bellek sızıntısı kaydedildi.
+
+## RC.4 ile kalıcı denetim
+
+[RC.4](../../cikti/rc4-local/README.md) ile LuCI’de **Ağ → Performans** üzerinden tek bir ana erişim noktası seçin. WHNAT kapalı başlar. **Kaydet ve Uygula** ile açıldığında servis Wi-Fi yeniden başlasa bile seçimi geri yükler. Aşağıdaki geçici sysfs denemelerinden önce kalıcı ayarı aynı sayfadan kapatın. Aksi halde servis beş saniye içinde elle yaptığınız değişikliği geri alabilir.
+
+## Yerel RC.3 değişiklikleri
+
+[Yerel imajlar](../../cikti/rc3-local/README.md) çevrimdışı test içindir. Bu belgedeki cihaz ölçümleri önceki imajlara aittir. Yeni sürüm de `whnat=0` ve `whnat_qdma=0` ile başlar.
+
+- QDMA0 RX tamponunda 64 bayt, QDMA1 üzerinde 32 bayt ayrılır. Donanımın iki baytlık hizalama payı ikisinde de korunur. Sürücü, derleme sırasında kullanılabilir alanın en az 1600 bayt olduğunu denetler.
+- `09` indirme paketlerini her NAPI turunda ayrı bir FIFO içinde toplar. Bütçe tam dolsa bile tur bitmeden gönderir. Her grup için tek aygıt referansı tutar, arayüzü ve oturum etiketini yeniden kontrol eder. Kuyruk disiplini çalışma sırasında değişebildiği için her paketi FIFO'dan ayırarak `dev_queue_xmit()` işlevine bir kez verir. Böylece her çerçevenin gönderim sonucu ayrı değerlendirilir.
+- `whnat_batches` en az iki paket içeren tur sayısını, `whnat_batched` bu turlarda işlenen toplam paket sayısını gösterir. Bu iki sayaç düşürülen paketleri de kapsar. `whnat_down` ve `whnat_dropped` sonuçları ayrı bildirir.
+- `10` normal Ethernet trafiğini DMA eşlemesi başarılı olduktan sonra BQL'ye kaydeder. TX tamamlamalarını tur başına toplar. WHNAT gönderme paketleri BQL dışında kalır.
+
+Karşılaştırmada aynı WAN sunucusunu, kanalı ve istemci konumunu kullanın. Her turda sayaçların baştaki ve sondaki farkını alın. En az 15 dakika boyunca indirme hızı, iki VPE'nin yükü, gecikme, TCP tekrarları ve kayıpları izleyin. Arayüz yeniden oluşturulduğunda WHNAT'ın kapandığını ve normal bağlantıların çalıştığını doğrulayın.
+
+## Önceki sürümün cihaz sonuçları
+
 **Deneysel özellik — varsayılan olarak kapalıdır.** İlk denemede yaşanan resetin nedeni çözüldü: Linux 6.18.39'daki `net_xmit_eval(e)` makrosu (`(e) == NET_XMIT_CN ? 0 : (e)`) başarılı gönderimde içindeki `dev_queue_xmit(skb)` ifadesini iki kez çalıştırıyordu; zaten tüketilmiş olan aynı `skb` ikinci kez Wi-Fi kuyruğuna verildiği için ilk bağlı indirme paketinde çekirdek çöküyordu. Sonucu önce `rc` değişkenine alıp `net_xmit_eval(rc)` şeklinde çağıran düzeltme (`3055d441…`) sonrasında VC220 üzerinde hem 2,4 GHz (`phy0-ap0`) hem 5 GHz (`phy1-ap0`) indirme testleri reset ve paket düşmesi olmadan geçti. 15 dakikalık uzun süreli kararlılık ve isteğe bağlı gönderme (`whnat_qdma=1`) henüz sınanmadı.
 
 [`09-econet-eth-whnat.patch`](../../overlay/package/kernel/econet-eth/patches/09-econet-eth-whnat.patch) varsayılan olarak kapalıdır. Açıldığında CPU, seçtiğiniz tek erişim noktası ile PPE arasında Ethernet çerçevelerini taşır. WED ve MT7663 yazılım seçimi değişmez. [XR500v sürümündeki ölçüm](https://github.com/Cris7015/xr500v-openwrt/releases) farklı 5 GHz radyo, GPON ve ek QDMA/mt76 değişiklikleri içeriyor.

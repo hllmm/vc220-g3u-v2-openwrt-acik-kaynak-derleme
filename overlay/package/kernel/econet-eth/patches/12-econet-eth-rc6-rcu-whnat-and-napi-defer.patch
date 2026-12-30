@@ -1,0 +1,272 @@
+EN751221: RC.6 lockless RCU WHNAT download ownership verification and
+runtime-tunable QDMA RX NAPI interrupt moderation (rx_defer_irqs/ns).
+
+1. Protect ppe->owner[] slots with RCU and defer flow deletion via
+   kfree_rcu(entry, rcu) + rcu_barrier() on deinit, eliminating per-packet
+   spin_lock_bh/LL-SC overhead from en75_whnat_match_down() on CPU0.
+2. Expose rx_defer_irqs (0..64) and rx_defer_ns (0..2000000) as writable
+   0644 module parameters that live-update qdma->napi_dev via WRITE_ONCE().
+
+--- a/econet_ppe.c
++++ b/econet_ppe.c
+@@ -16,6 +16,7 @@
+ #include <linux/jhash.h>
+ #include <linux/jiffies.h>
+ #include <linux/ktime.h>
++#include <linux/rcupdate.h>
+ #include <linux/module.h>
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+@@ -47,6 +48,7 @@
+ struct en75_flow_entry {
+ 	struct rhash_head node;
+ 	struct hlist_node bucket_node;
++	struct rcu_head rcu;
+ 	unsigned long cookie;
+ 	struct en75_foe_entry data;
+ 	enum en75_whnat_dir dir;
+@@ -188,13 +190,16 @@
+ 				      u16 hw_hash)
+ {
+ 	struct en75_foe_entry *hwe = &ppe->foe_table[hw_hash];
++	struct en75_flow_entry *old;
+ 	u32 ib1;
+ 	u16 ts;
+ 
+ 	/* Aging can reassign a slot before the previous cookie is destroyed. */
+-	if (ppe->owner[hw_hash])
+-		ppe->owner[hw_hash]->hw_hash = 0xffff;
+-	ppe->owner[hw_hash] = entry;
++	old = rcu_dereference_protected(ppe->owner[hw_hash],
++					lockdep_is_held(&ppe->lock));
++	if (old)
++		old->hw_hash = 0xffff;
++	rcu_assign_pointer(ppe->owner[hw_hash], entry);
+ 
+ 	/* Önce gövdeyi (ib1 hariç 76 bayt) yaz */
+ 	memcpy(&hwe->raw, &entry->data.raw, sizeof(hwe->raw));
+@@ -227,9 +232,10 @@
+ 	if (entry->hw_hash >= EN75_PPE_ENTRIES)
+ 		return false;
+ 
+-	if (ppe->owner[entry->hw_hash] != entry)
++	if (rcu_dereference_protected(ppe->owner[entry->hw_hash],
++				      lockdep_is_held(&ppe->lock)) != entry)
+ 		return false;
+-	ppe->owner[entry->hw_hash] = NULL;
++	RCU_INIT_POINTER(ppe->owner[entry->hw_hash], NULL);
+ 	hwe = &ppe->foe_table[entry->hw_hash];
+ 	ib1 = READ_ONCE(hwe->ib1);
+ 	ib1 &= ~EN75_FOE_IB1_STATE;
+@@ -371,14 +377,11 @@
+ 	if (slot >= EN75_PPE_ENTRIES)
+ 		return false;
+ 
+-	if (unlikely(!spin_trylock_bh(&ppe->lock))) {
+-		atomic_inc(&ppe->wifi.lock_contended);
+-		spin_lock_bh(&ppe->lock);
+-	}
+-	entry = ppe->owner[slot];
++	rcu_read_lock();
++	entry = rcu_dereference(ppe->owner[slot]);
+ 	ok = entry && entry->dir == EN75_WIFI_DOWN &&
+ 	     ether_addr_equal(dest, entry->data.ipv4.l2.dmac);
+-	spin_unlock_bh(&ppe->lock);
++	rcu_read_unlock();
+ 	return ok;
+ }
+ 
+@@ -828,7 +831,7 @@
+ 	ppe->stats.flow_del++;
+ 	spin_unlock_bh(&ppe->lock);
+ 
+-	kfree(entry);
++	kfree_rcu(entry, rcu);
+ 	return cleared;
+ }
+ 
+@@ -894,7 +897,7 @@
+ 			lastused = jiffies - delta * HZ;
+ 			entry->lastused = lastused;
+ 		} else {
+-			ppe->owner[entry->hw_hash] = NULL;
++			RCU_INIT_POINTER(ppe->owner[entry->hw_hash], NULL);
+ 			entry->hw_hash = 0xffff;
+ 			WRITE_ONCE(ppe->flow_gen, ppe->flow_gen + 1);
+ 		}
+@@ -1067,6 +1070,7 @@
+ 	seq_printf(m, "whnat_fallback : %d\n", atomic_read(&wifi->fallback));
+ 	seq_printf(m, "whnat_dropped  : %d\n", atomic_read(&wifi->dropped));
+ 	seq_printf(m, "whnat_lock_contended: %d\n", atomic_read(&wifi->lock_contended));
++	seq_printf(m, "whnat_rcu      : 1\n");
+ 	seq_printf(m, "enabled        : %d\n", ppe->enabled);
+ 	seq_printf(m, "wan_dp         : %u\n", ppe_wan_dp);
+ 	seq_printf(m, "foe_entries    : %u\n", EN75_PPE_ENTRIES);
+@@ -1112,10 +1116,14 @@
+ 			__be32 ndip = htonl(e->ipv4.new_t.dip);
+ 
+ 			if (state == EN75_FOE_STATE_BIND) {
++				struct en75_flow_entry *own;
++
+ 				spin_lock_bh(&ppe->lock);
+-				if (ppe->owner[i] && ppe->owner[i]->dir == EN75_WIFI_UP)
++				own = rcu_dereference_protected(ppe->owner[i],
++								lockdep_is_held(&ppe->lock));
++				if (own && own->dir == EN75_WIFI_UP)
+ 					path = " whnat=up";
+-				if (ppe->owner[i] && ppe->owner[i]->dir == EN75_WIFI_DOWN)
++				if (own && own->dir == EN75_WIFI_DOWN)
+ 					path = " whnat=down";
+ 				spin_unlock_bh(&ppe->lock);
+ 			}
+@@ -1300,4 +1308,5 @@
+ 				  ppe->foe_phys);
+ 
+ 	rhashtable_free_and_destroy(&ppe->flow_table, en75_flow_free_cb, NULL);
++	rcu_barrier();
+ }
+--- a/econet_ppe.h
++++ b/econet_ppe.h
+@@ -15,6 +15,7 @@
+ #include <linux/etherdevice.h>
+ #include <linux/netdevice.h>
+ #include <linux/netfilter.h>
++#include <linux/rcupdate.h>
+ #include <linux/rhashtable.h>
+ #include <linux/skbuff.h>
+ #include <linux/types.h>
+@@ -297,7 +298,7 @@
+ 	dma_addr_t foe_phys;
+ 
+ 	struct en75_whnat wifi;
+-	struct en75_flow_entry **owner;
++	struct en75_flow_entry __rcu **owner;
+ 	u32 *foe_check;
+ 	u32 active_flows;
+ 	u16 flow_gen;
+--- a/econet_qdma.c
++++ b/econet_qdma.c
+@@ -10,6 +10,7 @@
+ #include <linux/of_reserved_mem.h>
+ #include <linux/jhash.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/prefetch.h>
+ 
+ /* Leave room for mt76 TX on LAN. PTM keeps its original RX layout. */
+@@ -23,12 +24,7 @@
+ MODULE_PARM_DESC(whnat_qdma, "Prepare EN751221 QDMA0 for Wi-Fi uploads at probe (default off)");
+ 
+ static unsigned int rx_defer_irqs;
+-module_param(rx_defer_irqs, uint, 0444);
+-MODULE_PARM_DESC(rx_defer_irqs, "QDMA RX NAPI ertelenen donanim kesme sayisi (varsayilan 0)");
+-
+ static unsigned long rx_defer_ns;
+-module_param(rx_defer_ns, ulong, 0444);
+-MODULE_PARM_DESC(rx_defer_ns, "QDMA RX NAPI erteleme suresi ns (varsayilan 0)");
+ 
+ #include "asm-generic/int-ll64.h"
+ #include "linux/bitmap.h"
+@@ -145,6 +141,67 @@
+ 	const struct en75_soc_data	*soc;
+ };
+ 
++static DEFINE_MUTEX(en75_qdma_list_lock);
++static struct en75_qdma *en75_qdmas[EN75_NUM_QDMA];
++
++static void en75_qdma_apply_defer_locked(void)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(en75_qdmas); i++) {
++		struct en75_qdma *qdma = en75_qdmas[i];
++
++		if (!qdma || !qdma->napi_dev)
++			continue;
++		WRITE_ONCE(qdma->napi_dev->napi_defer_hard_irqs, rx_defer_irqs);
++		WRITE_ONCE(qdma->napi_dev->gro_flush_timeout, rx_defer_ns);
++	}
++}
++
++static int en75_set_rx_defer_irqs(const char *val, const struct kernel_param *kp)
++{
++	unsigned int v;
++	int ret = kstrtouint(val, 0, &v);
++
++	if (ret || v > 64)
++		return ret ? ret : -EINVAL;
++
++	mutex_lock(&en75_qdma_list_lock);
++	rx_defer_irqs = v;
++	en75_qdma_apply_defer_locked();
++	mutex_unlock(&en75_qdma_list_lock);
++	return 0;
++}
++
++static const struct kernel_param_ops en75_rx_defer_irqs_ops = {
++	.set = en75_set_rx_defer_irqs,
++	.get = param_get_uint,
++};
++module_param_cb(rx_defer_irqs, &en75_rx_defer_irqs_ops, &rx_defer_irqs, 0644);
++MODULE_PARM_DESC(rx_defer_irqs, "QDMA RX NAPI ertelenen donanim kesme sayisi (0..64, varsayilan 0)");
++
++static int en75_set_rx_defer_ns(const char *val, const struct kernel_param *kp)
++{
++	unsigned long v;
++	int ret = kstrtoul(val, 0, &v);
++
++	if (ret || v > 2000000UL)
++		return ret ? ret : -EINVAL;
++
++	mutex_lock(&en75_qdma_list_lock);
++	rx_defer_ns = v;
++	en75_qdma_apply_defer_locked();
++	mutex_unlock(&en75_qdma_list_lock);
++	return 0;
++}
++
++static const struct kernel_param_ops en75_rx_defer_ns_ops = {
++	.set = en75_set_rx_defer_ns,
++	.get = param_get_ulong,
++};
++module_param_cb(rx_defer_ns, &en75_rx_defer_ns_ops, &rx_defer_ns, 0644);
++MODULE_PARM_DESC(rx_defer_ns, "QDMA RX NAPI erteleme suresi ns (0..2000000, varsayilan 0)");
++
+ static void en75_fill_rx_queue(struct en75_q_rx *q, u32 end_i)
+ {
+ 	u32 ndesc = q->ndesc;
+@@ -1258,8 +1315,16 @@
+ 		}
+ 	}
+ 
+-	if (qdma->napi_dev)
++	mutex_lock(&en75_qdma_list_lock);
++	if (qdma->id >= 0 && qdma->id < ARRAY_SIZE(en75_qdmas) &&
++	    en75_qdmas[qdma->id] == qdma)
++		en75_qdmas[qdma->id] = NULL;
++	mutex_unlock(&en75_qdma_list_lock);
++
++	if (qdma->napi_dev) {
+ 		free_netdev(qdma->napi_dev);
++		qdma->napi_dev = NULL;
++	}
+ 
+ 	return 0;
+ }
+@@ -1386,10 +1451,14 @@
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	qdma->napi_dev->threaded = false;
+-	qdma->napi_dev->napi_defer_hard_irqs = rx_defer_irqs;
+-	qdma->napi_dev->gro_flush_timeout = rx_defer_ns;
+ 	snprintf(qdma->napi_dev->name, sizeof qdma->napi_dev->name, "qdma%d_eth", id);
+ 
++	mutex_lock(&en75_qdma_list_lock);
++	if (id >= 0 && id < ARRAY_SIZE(en75_qdmas))
++		en75_qdmas[id] = qdma;
++	en75_qdma_apply_defer_locked();
++	mutex_unlock(&en75_qdma_list_lock);
++
+ 	err = en75_init(eth->dev, qdma, irqs, num_irqs);
+ 	if (err) {
+ 		en75_qdma_destroy(qdma);

@@ -1,8 +1,3 @@
-uci -q batch << 'UCI'
-set firewall.@defaults[0].flow_offloading='1'
-commit firewall
-UCI
-
 # OpenWrt mode 2 selects both VPEs. Keep explicit settings across sysupgrade.
 if [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = tplink,vc220-g3u-v2 ] &&
    [ "$(cat /sys/devices/system/cpu/online 2>/dev/null)" = 0-1 ] &&

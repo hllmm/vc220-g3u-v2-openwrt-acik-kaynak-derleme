@@ -1,0 +1,84 @@
+#!/bin/sh
+# NETDEV_GOING_DOWN or a bridge change clears the driver's AP selection.
+# Keep steady-state monitoring to one sysfs read. Back off progressively on
+# transient waits or hard errors, and stay quiet after fallback until reload.
+
+control=/sys/class/net/eth0/device/whnat
+state=/var/run/vc220-whnat.state
+backoff_file=/var/run/vc220-whnat.backoff
+
+want="$1"
+delay=5
+last_logged=-1
+
+matches_want() {
+	[ "$1" = "$want" ] && return 0
+	case "$want" in
+		"phy1-ap0 phy0-ap0") [ "$1" = "phy0-ap0 phy1-ap0" ] && return 0 ;;
+	esac
+	return 1
+}
+
+write_backoff() {
+	[ "$1" = "$last_logged" ] && return 0
+	echo "$1" > "$backoff_file" 2>/dev/null || true
+	last_logged="$1"
+}
+
+while sleep "$delay"; do
+	if [ -r "$control" ] && read -r current < "$control" && matches_want "$current"; then
+		delay=5
+		write_backoff 0
+		continue
+	fi
+
+	st="$(cat "$state" 2>/dev/null)"
+	case "$st" in
+		fallback|disabled|stopped)
+			delay=60
+			write_backoff 0
+			continue
+			;;
+	esac
+
+	/etc/init.d/vc220-whnat retry
+
+	st="$(cat "$state" 2>/dev/null)"
+	case "$st" in
+		active)
+			delay=5
+			write_backoff 0
+			;;
+		waiting)
+			case "$delay" in
+				2) delay=4 ;;
+				4) delay=8 ;;
+				8) delay=15 ;;
+				15|30) delay=30 ;;
+				*) delay=2 ;;
+			esac
+			write_backoff "$delay"
+			;;
+		rejected|error|vlan|driver)
+			case "$delay" in
+				5) delay=10 ;;
+				10) delay=20 ;;
+				20|40) delay=40 ;;
+				*) delay=5 ;;
+			esac
+			write_backoff "$delay"
+			;;
+		sqm|firewall)
+			delay=15
+			write_backoff "$delay"
+			;;
+		fallback|disabled|stopped)
+			delay=60
+			write_backoff 0
+			;;
+		*)
+			delay=5
+			write_backoff "$delay"
+			;;
+	esac
+done

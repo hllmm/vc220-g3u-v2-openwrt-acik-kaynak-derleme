@@ -1,0 +1,10 @@
+{
+	"luci-app-vc220": {
+		"description": "VC220 performance and WHNAT",
+		"read": {
+			"ubus": { "vc220": [ "status" ] },
+			"uci": [ "vc220" ]
+		},
+		"write": { "uci": [ "vc220" ] }
+	}
+}

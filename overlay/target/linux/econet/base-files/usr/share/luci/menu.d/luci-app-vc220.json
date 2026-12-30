@@ -1,0 +1,8 @@
+{
+	"admin/network/performance": {
+		"title": "Performans",
+		"order": 65,
+		"action": { "type": "view", "path": "network/vc220" },
+		"depends": { "acl": [ "luci-app-vc220" ] }
+	}
+}

@@ -10,6 +10,10 @@ Bu çalışma [sarss58'in derleme projesine](https://github.com/sarss58/vc220-g3
 
 ## Hazır imaj seçimi
 
+**[Yerel RC.4 imajları ve test sonuçları](cikti/rc4-local/README.md)** · DSL ve Fiber profillerinde **Ağ → Performans** sayfasından WHNAT ayarını kalıcı olarak değiştirebilir, CPU yükünü ve gelişmiş sayaçları izleyebilirsiniz. WHNAT varsayılan olarak kapalıdır. RC.4 çevrimdışı doğrulandı. Aşağıdaki cihaz ölçümleri önceki sürümlere aittir.
+
+**Yerel RC.3 derlemesi** için [DSL, Fiber ve doğrulama sonuçları](cikti/rc3-local/README.md) sayfasına bakın. `rc3-local` dosyaları aşağıdaki yayımlanmış sürümden sonra yapılan değişiklikleri içerir. WHNAT kapalı başlar. Yeni radyo ayarlarında ülke Türkiye (`TR`) olur.
+
 [v0.1.0-rc.3 deneysel sürümünü indir](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/tag/v0.1.0-rc.3) · [SHA-256 değerleri](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/download/v0.1.0-rc.3/SHA256SUMS)
 
 | Kullanım | İmaj dosyasının sonu | Temiz kurulumdaki WAN |

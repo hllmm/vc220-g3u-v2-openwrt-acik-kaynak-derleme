@@ -1,0 +1,7 @@
+config performance 'whnat'
+	option enabled '0'
+	option interface 'phy1-ap0'
+
+config tuning 'bql'
+	option eth0_limit_min '32768'
+	option eth1_limit_min '0'

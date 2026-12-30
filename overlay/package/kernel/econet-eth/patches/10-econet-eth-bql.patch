@@ -1,0 +1,271 @@
+EN751221: serialize TX stop, BQL charge and completion on the QDMA ring.
+
+Inspired by Cristian Papa's 930-400 (GPL-2.0-only) in Cris7015/openwrt
+d64cbd841147c84e6ab4136113bcf32e4f589cd7. This target maps one GDM to
+each QDMA and uses a single TX queue per GDM. Charge only committed
+netdev traffic and complete bytes once per poll, including error cleanup.
+
+diff --git a/econet_port.c b/econet_port.c
+index f46bb6f..b271f52 100644
+--- a/econet_port.c
++++ b/econet_port.c
+@@ -274,9 +274,8 @@ static u32 __maybe_unused en75_get_dsa_tag(struct sk_buff *skb, struct net_devic
+ static netdev_tx_t en75_dev_xmit(struct sk_buff *skb, struct net_device *dev)
+ {
+ 	struct en75_gdm_port *port = netdev_priv(dev);
+-	int qid, ret = 0, len;
++	int qid, ret;
+ 	u32 tag;
+-	struct netdev_queue *txq;
+ 	union desc_msg msg = {0};
+ 
+ 	/* EN751221 TX'te inline 4B MTK Special Tag'i (tag_mtk.c) oldugu gibi gonderir;
+@@ -299,8 +298,6 @@ static netdev_tx_t en75_dev_xmit(struct sk_buff *skb, struct net_device *dev)
+ 	}
+ 	set_etx_fport(&msg.etx, port->fport);
+ 
+-	txq = netdev_get_tx_queue(dev, qid);
+-
+ 	/* Non-linear skbs are unsupported, we shouldn't get them but
+ 	 * if we do, we'll attempt to linearize. */
+ 	if (skb_linearize(skb))
+@@ -311,23 +308,15 @@ static netdev_tx_t en75_dev_xmit(struct sk_buff *skb, struct net_device *dev)
+ 		dev->stats.tx_dropped++;
+ 		return NETDEV_TX_OK;
+ 	}
+-	len = skb->len;
+-
+-	netdev_tx_sent_queue(txq, len);
+ 
++	/* QDMA stops the queue under its ring lock. Positive EBUSY
++	 * consumed the last usable descriptor, negative did not.
++	 */
+ 	ret = en75_qdma_xmit(port->qdma, skb, &msg, 0);
+-
+-	if (ret < 0) {
+-		netdev_tx_completed_queue(txq, 1, len);
+-		if (ret == -EBUSY) {
+-			netif_tx_stop_queue(txq);
+-			return NETDEV_TX_BUSY;
+-		}
++	if (ret == -EBUSY)
++		return NETDEV_TX_BUSY;
++	if (ret < 0)
+ 		goto error;
+-	}
+-
+-	if (ret == EBUSY)
+-		netif_tx_stop_queue(txq);
+ 
+ 	return NETDEV_TX_OK;
+ 
+diff --git a/econet_qdma.c b/econet_qdma.c
+index d281533..1a8ab1d 100644
+--- a/econet_qdma.c
++++ b/econet_qdma.c
+@@ -87,6 +87,7 @@ struct en75_q_tx {
+ 	u16				freelist_head;
+ 	u16				freelist_tail;
+ 	atomic_t			inflight;
++	struct netdev_queue		*stopped_txq;
+ 
+ 	/* Not modified after init */
+ 	struct en75_qdma		*qdma;
+@@ -527,8 +528,43 @@ static void en75_rx_kick_start(struct en75_q_rx *q)
+ 		      HRTIMER_MODE_REL);
+ }
+ 
++/* One GDM per QDMA, one software TX queue per GDM (04) and one
++ * completion NAPI. WHNAT descriptors have no BQL charge.
++ */
++struct en75_bql {
++	struct netdev_queue *txq;
++	unsigned int packets;
++	unsigned int bytes;
++	bool reclaimed;
++};
++
++static void en75_bql_collect(struct en75_bql *bql, struct sk_buff *skb)
++{
++	if (!bql->txq)
++		bql->txq = netdev_get_tx_queue(skb->dev, skb_get_queue_mapping(skb));
++	bql->packets++;
++	bql->bytes += skb->len;
++}
++
++static void en75_bql_complete(struct en75_q_tx *q, struct en75_bql *bql, bool wake)
++{
++	lockdep_assert_held(&q->lock_bh);
++	if (bql->packets)
++		netdev_tx_completed_queue(bql->txq, bql->packets, bql->bytes);
++
++	/* A WHNAT completion can also free space for a stopped GDM.
++	 * Recheck under the same lock used to stop the queue.
++	 */
++	if (q->stopped_txq && atomic_read(&q->inflight) < q->ndesc - 1) {
++		if (wake)
++			netif_tx_wake_queue(q->stopped_txq);
++		q->stopped_txq = NULL;
++	}
++}
++
+ static int en75_poll_tx_complete(struct napi_struct *napi, int budget)
+ {
++	struct en75_bql bql[QDMA_NUM_CHAINS] = {};
+ 	struct qregs_doneq_state state;
+ 	struct en75_tx_doneq *done_q;
+ 	struct en75_qdma *qdma;
+@@ -544,11 +580,10 @@ static int en75_poll_tx_complete(struct napi_struct *napi, int budget)
+ 	head = head % done_q->size;
+ 	irq_queued = get_qregs_doneq_state_length(&state);
+ 
+-	while (irq_queued > 0 && done < budget) {
++	while (irq_queued > 0 && (!budget || done < budget)) {
+ 		u32 index, qid, val = done_q->q[head];
+ 		struct en75_q_tx_ent *e;
+ 		struct en75_q_tx *q;
+-		struct netdev_queue *txq;
+ 		struct sk_buff *skb;
+ 		struct desc desc;
+ 
+@@ -598,6 +633,7 @@ static int en75_poll_tx_complete(struct napi_struct *napi, int budget)
+ 		q->entry[q->freelist_tail].freelist_next = index;
+ 		q->freelist_tail = index;
+ 		atomic_dec(&q->inflight);
++		bql[qid].reclaimed = true;
+ 
+ 		/* WHNAT descriptors have no netdev queue or BQL charge. */
+ 		if (!skb->dev) {
+@@ -606,18 +642,21 @@ static int en75_poll_tx_complete(struct napi_struct *napi, int budget)
+ 			continue;
+ 		}
+ 
+-		txq = netdev_get_tx_queue(skb->dev,
+-					  skb_get_queue_mapping(skb));
+-		netdev_tx_completed_queue(txq, 1, skb->len);
+-		if (netif_tx_queue_stopped(txq))
+-			netif_tx_wake_queue(txq);
+-
++		en75_bql_collect(&bql[qid], skb);
+ 		dev_kfree_skb_any(skb);
+ 	}
+ 
+ 	if (done) {
+ 		int i, len = done >> 7;
+ 
++		for (i = 0; i < ARRAY_SIZE(bql); i++) {
++			struct en75_q_tx *q = &qdma->q_tx[i];
++
++			if (!bql[i].reclaimed)
++				continue;
++			guard(spinlock)(&q->lock_bh);
++			en75_bql_complete(q, &bql[i], true);
++		}
+ 		for (i = 0; i < len; i++) {
+ 			en75_rreg(&qdma->regs->done_queue.pop_back);
+ 			en75_wreg(0x80U, &qdma->regs->done_queue.pop_back);
+@@ -639,13 +678,15 @@ static int en75_poll_tx_complete(struct napi_struct *napi, int budget)
+ 		}
+ 	}
+ 
+-	return done;
++	return budget ? done : 0;
+ }
+ 
+ int en75_qdma_xmit(struct en75_qdma *qdma, struct sk_buff *skb,
+ 		   union desc_msg *msg, int qid)
+ {
+ 	struct en75_q_tx *q = &qdma->q_tx[qid];
++	struct netdev_queue *txq = skb->dev ?
++		netdev_get_tx_queue(skb->dev, skb_get_queue_mapping(skb)) : NULL;
+ 	int len = skb_headlen(skb);
+ 	struct en75_q_tx_ent *e;
+ 	u16 index, next_index;
+@@ -661,12 +702,12 @@ int en75_qdma_xmit(struct en75_qdma *qdma, struct sk_buff *skb,
+ 
+ 	index = q->freelist_head;
+ 	if (index == 0xffff)
+-		return -EBUSY;
++		goto full;
+ 
+ 	e = &q->entry[index];
+ 	next_index = e->freelist_next;
+ 	if (next_index == 0xffff)
+-		return -EBUSY;
++		goto full;
+ 
+ 	addr = dma_map_single(qdma->dev, skb->data, len, DMA_TO_DEVICE);
+ 	ret = dma_mapping_error(qdma->dev, addr);
+@@ -687,8 +728,13 @@ int en75_qdma_xmit(struct en75_qdma *qdma, struct sk_buff *skb,
+ 	e->dma_len = len;
+ 	q->freelist_head = next_index;
+ 
+-	if (skb->dev)
++	/* No failure after this point. Charge before publishing tx_cpui,
++	 * never complete from the producer to undo a failed submission.
++	 */
++	if (txq) {
++		netdev_tx_sent_queue(txq, skb->len);
+ 		skb_tx_timestamp(skb);
++	}
+ 
+ 	dma_wmb();
+ 	en75_wreg((u32)next_index, &q->qchain_regs->tx_cpui);
+@@ -704,8 +750,18 @@ int en75_qdma_xmit(struct en75_qdma *qdma, struct sk_buff *skb,
+ 		q->debug_tx_cnt[chq]++;
+ 	}
+ 
+-	return q->entry[next_index].freelist_next == 0xffff ?
+-		EBUSY : 0;
++	if (q->entry[next_index].freelist_next != 0xffff)
++		return 0;
++	ret = EBUSY;
++	goto stop;
++full:
++	ret = -EBUSY;
++stop:
++	if (txq) {
++		q->stopped_txq = txq;
++		netif_tx_stop_queue(txq);
++	}
++	return ret;
+ }
+ 
+ bool en75_whnat_qdma_ready(struct en75_qdma *qdma)
+@@ -1270,23 +1326,20 @@ int en75_qdma_unuse(struct en75_qdma *qdma)
+ 
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_tx); i++) {
+ 		struct en75_q_tx *q = &qdma->q_tx[i];
+-	
++		struct en75_bql bql = {};
++
+ 		guard(spinlock_bh)(&q->lock_bh);
+ 		for (j = 0; j < q->ndesc; j++) {
+ 			struct en75_q_tx_ent *e = &q->entry[j];
+ 
+ 			/* In the free list already */
+-			if (!e->dma_addr)
++			if (!e->skb)
+ 				continue;
+ 
+ 			dma_unmap_single(qdma->dev, e->dma_addr, e->dma_len,
+ 					DMA_TO_DEVICE);
+-			if (e->skb && e->skb->dev) {
+-				struct netdev_queue *txq =
+-					netdev_get_tx_queue(e->skb->dev,
+-							    skb_get_queue_mapping(e->skb));
+-				netdev_tx_completed_queue(txq, 1, e->skb->len);
+-			}
++			if (e->skb->dev)
++				en75_bql_collect(&bql, e->skb);
+ 			dev_kfree_skb_any(e->skb);
+ 			memset(e, 0, sizeof(*e));
+ 
+@@ -1295,6 +1348,7 @@ int en75_qdma_unuse(struct en75_qdma *qdma)
+ 			q->freelist_tail = j;
+ 		}
+ 		atomic_set(&q->inflight, 0);
++		en75_bql_complete(q, &bql, false);
+ 	}
+ 
+ 	if (qdma->destroying)

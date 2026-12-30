@@ -34,6 +34,21 @@
 		linux,usable-memory-range = <0x00020000 0x07fe0000>;
 	};
 
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		ramoops@7c00000 {
+			compatible = "ramoops";
+			reg = <0x07c00000 0x00040000>;
+			record-size = <0x00010000>;
+			console-size = <0x00020000>;
+			pmsg-size = <0x00008000>;
+			ecc-size = <16>;
+		};
+	};
+
 	leds {
 		compatible = "gpio-leds";
 
@@ -143,6 +158,13 @@
 		gpio = <&gpio0 20 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		regulator-always-on;
+	};
+
+	wdt: watchdog@1fbf0100 {
+		compatible = "econet,en751221-wdt";
+		reg = <0x1fbf0100 0x40>;
+		clocks = <&scuclk EN751221_CLK_BUS>;
+		clock-names = "bus";
 	};
 };
 
