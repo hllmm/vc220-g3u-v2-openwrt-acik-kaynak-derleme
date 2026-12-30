@@ -2,7 +2,7 @@
 
 [İsteğe bağlı çift VPE denemesi ve ölçüm rehberi](deneysel/dual-vpe/README.md) — DSL destekli ve yalnızca Ethernet kullanan iki profil ayrı dizinde derlenir. Bu sayfadaki standart derleme çift VPE yamalarını uygulamaz.
 
-[Deneysel WHNAT ve 5 GHz test rehberi](deneysel/dual-vpe/WHNAT.md) — `09`–`16` yamaları Wi-Fi arayüzleri için varsayılanı kapalı RCU/doğrudan gönderimli CPU–PPE aktarımı (`whnat_direct=1`, tek veya eş zamanlı çift bant) ekler. Canlı VC220 testinde 5 GHz (`phy1-ap0`) üzerinde 14,71 GB / 9,60 milyon hızlandırılmış paket (~99,4 Mbit/s), 4× `wifi reload` ve soğuma sıfır düşme/reset ile doğrulandı. Gönderme (`whnat_qdma=1`) ve fiziksel VDSL hattı henüz sınanmadı.
+[Deneysel WHNAT ve 5 GHz test rehberi](deneysel/dual-vpe/WHNAT.md) — `09`–`18` yamaları Wi-Fi arayüzleri için varsayılanı kapalı RCU/doğrudan gönderimli MIPS fastpath CPU–PPE aktarımı (`whnat_direct=1`, `whnat_fastpath=1`, tek veya eş zamanlı çift bant, isteğe bağlı `whnat_ipv6=0`) ekler; `mt76` `909` yaması ise CPU1 DMA bölme ve TX cleanup yükünü azaltır. Canlı VC220 testinde 5 GHz (`phy1-ap0`) üzerinde `102,34 Mbit/s` eşzamanlı A/B ölçümünde toplam CPU `%50,6 → %40,9` (CPU1 SoftIRQ `%25,9 → %7,8`, 0 düşme), kablolu Ethernet'te `100,97 Mbit/s` `%3,7` CPU ile doğrulandı. Gönderme (`whnat_qdma=1`) ve fiziksel VDSL hattı henüz sınanmadı.
 
 > **Deneysel sürüm.** Bir VC220-G3u v2 üzerinde iki çift VPE profili de açıldı ve Ethernet üzerinden PPPoE ile internete bağlandı. Gerçek VDSL hattında senkron ve PPPoE henüz sınanmadı. Stok TP-Link arayüzüne `sysupgrade.bin` yüklemeyin.
 
@@ -10,7 +10,7 @@ Bu çalışma [sarss58'in derleme projesine](https://github.com/sarss58/vc220-g3
 
 ## Hazır imaj seçimi
 
-[v0.1.0-rc.4 deneysel sürümünü indir](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/tag/v0.1.0-rc.4) · [SHA-256 değerleri](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/download/v0.1.0-rc.4/SHA256SUMS)
+[v0.1.0-rc.5 deneysel sürümünü indir](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/tag/v0.1.0-rc.5) · [SHA-256 değerleri](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/download/v0.1.0-rc.5/SHA256SUMS)
 
 | Kullanım | İmaj dosyasının sonu | Temiz kurulumdaki WAN |
 | --- | --- | --- |
@@ -19,7 +19,7 @@ Bu çalışma [sarss58'in derleme projesine](https://github.com/sarss58/vc220-g3
 
 **Sadece uyumlu OpenWrt kurulu VC220-G3u v2 için.** [Ön kontrolleri](KONTROL.md) tamamlayın. İndirdiğiniz dosyayı `SHA256SUMS` ile karşılaştırın. İmaj kontrolünü zorla geçmeyin. Önceki ayarlar korunuyorsa tablodaki WAN varsayılanları uygulanmayabilir. Fiberde PPPoE veya VLAN gerekiyorsa [WAN seçimini](#wan-seçimi) sağlayıcınıza göre yapın. Temiz kurulumda yönetici parolasını belirleyin.
 
-Bu sürümde `dsl` imajı bir VC220-G3u v2 üzerinde `sysupgrade` ile yüklenip doğrulandı (çift VPE, Ethernet PPPoE, WHNAT doğrudan gönderim + 14,71 GB / 4× `wifi reload`, QDMA RX refill, `mt76` `906`–`908`, donanım watchdog + `ramoops`, 5 sekmeli **Ağ → Performans** LuCI arayüzü ve dengeli DSL SMP kilidi + CPU0 sabitlemesi). WHNAT varsayılan olarak kapalı başlar. `fiber` imajı derleme ve içerik testlerinden geçti, fiziksel cihaza henüz yüklenmedi.
+Bu sürümde `dsl` imajı bir VC220-G3u v2 üzerinde `sysupgrade` ile yüklenip doğrulandı (çift VPE, Ethernet PPPoE, WHNAT MIPS fastpath `17`–`18` + `mt76` DMA `909`, 5 GHz `102,34 Mbit/s` `%40,9` toplam CPU / 0 düşme, Ethernet `100,97 Mbit/s` `%3,7` CPU, donanım watchdog + `ramoops`, güncel 5 sekmeli **Ağ → Performans** LuCI arayüzü ve dengeli DSL SMP kilidi + CPU0 sabitlemesi). WHNAT ve `whnat_ipv6` varsayılan olarak kapalı başlar. `fiber` imajı derleme ve içerik testlerinden geçti, fiziksel cihaza henüz yüklenmedi.
 
 ## Kaynaktan derleme
 
