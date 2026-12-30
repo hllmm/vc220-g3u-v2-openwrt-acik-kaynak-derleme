@@ -236,6 +236,31 @@ with tempfile.TemporaryDirectory() as temp:
             assert b'whnat_direct   : 1' in ethernet
             assert b'en75_whnat_batch_flush' not in ethernet
             print('WHNAT direct TX marker present, no batch flush symbol')
+        if (ow/'package/kernel/econet-eth/patches/17-econet-eth-whnat-hotpath-opt.patch').is_file():
+            assert b'whnat_fastpath : 1' in ethernet
+            assert b'en75_whnat_match_down' not in ethernet
+            print('WHNAT fastpath marker present, match_down inlined')
+        if (ow/'package/kernel/econet-eth/patches/18-econet-eth-tx-batch-vdsl-and-ipv6-whnat.patch').is_file():
+            assert b'whnat_ipv6     : %d' in ethernet
+            assert b'parmtype=whnat_ipv6:bool' in ethernet
+            assert re.search(r'\bR_MIPS_26\s+\w+\s+napi_consume_skb\b', reloc), 'TX completion batch missing napi_consume_skb'
+            print('Patch 18 TX batch (napi_consume_skb), VDSL VLAN unwrap & opt-in IPv6 WHNAT markers OK')
+        if (ow/'package/kernel/mt76/patches/909-mt76-mips-dma-fastpath-and-tx-cleanup-batch.patch').is_file():
+            mt76_ko = extract('-cat', 'lib/modules/6.18.39/mt76.ko')
+            mt76_path = Path(temp) / 'mt76.ko'
+            mt76_path.write_bytes(mt76_ko)
+            objdumps = sorted((ow / 'staging_dir').glob('toolchain-mips_*/bin/*-objdump'))
+            assert objdumps, 'MIPS objdump not found in staging_dir'
+            dis_ko = sp.check_output([objdumps[0], '-d', '--disassemble=mt76_queue_tx_complete', mt76_path], text=True)
+            assert 'mt76_queue_tx_complete' in dis_ko and not re.search(r'\bdivu?\b', dis_ko), \
+                'unexpected div/divu in packaged mt76.ko mt76_queue_tx_complete'
+            mt76_dirs = sorted((ow / 'build_dir/target-mips_24kc_musl/linux-econet_en751221').glob('mt76-*'))
+            assert len(mt76_dirs) == 1, mt76_dirs
+            for obj_name in ('dma.o', 'tx.o'):
+                dis_obj = sp.check_output([objdumps[0], '-d', mt76_dirs[0] / obj_name], text=True)
+                assert not re.search(r'\bdivu?\b', dis_obj), f'unexpected div/divu in mt76 {obj_name}'
+            print('MT76 Patch 909: zero div/divu in packaged mt76.ko TX complete and dma.o/tx.o, mt76.ko SHA256',
+                  hashlib.sha256(mt76_ko).hexdigest())
         print('MIPS econet-eth.ko: single Wi-Fi TX call site OK')
         if rc3:
             assert b'whnat_batches ' in ethernet and b'whnat_batched ' in ethernet

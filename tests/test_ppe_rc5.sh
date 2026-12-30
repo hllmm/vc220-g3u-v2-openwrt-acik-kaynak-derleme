@@ -48,6 +48,9 @@ patches = [
     '11-econet-eth-ppe-cache-and-telemetry.patch',
     '12-econet-eth-rc6-rcu-whnat-and-napi-defer.patch',
     '13-econet-eth-rc6-dual-band-whnat.patch',
+    '16-econet-eth-whnat-direct-tx.patch',
+    '17-econet-eth-whnat-hotpath-opt.patch',
+    '18-econet-eth-tx-batch-vdsl-and-ipv6-whnat.patch',
 ]
 for pname in patches:
     sub = extract_file_patch(root / 'overlay/package/kernel/econet-eth/patches' / pname, targets)
@@ -55,16 +58,18 @@ for pname in patches:
         subprocess.run(['patch', '-p1', '--batch', '--fuzz=0'], cwd=src, input=sub, text=True, check=True)
 
 c_text = (src / 'econet_ppe.c').read_text(encoding='utf-8')
-def grab(start_marker, end_marker):
-    s = c_text.index(start_marker)
-    e = c_text.index(end_marker, s)
-    return c_text[s:e]
+h_text = (src / 'econet_ppe.h').read_text(encoding='utf-8')
+def grab(text, start_marker, end_marker):
+    s = text.index(start_marker)
+    e = text.index(end_marker, s)
+    return text[s:e]
 
 snippet = '\n'.join([
-    grab('static void en75_ppe_cache_clear_all(', 'static u16 en75_foe_sw_bucket('),
-    grab('static bool en75_ppe_clear_hw_locked(', 'static inline u32 en75_ppe_pack_check('),
-    grab('bool en75_whnat_match_down(', '/* Mangle (NAT/MAC'),
-    grab('static bool en75_ppe_remove_flow(', 'static int en75_ppe_flow_stats('),
+    grab(h_text, 'static inline bool en75_whnat_match_down(', 'static inline void en75_whnat_stats_commit('),
+    grab(c_text, 'static void en75_ppe_cache_clear_all(', 'static u16 en75_foe_sw_bucket('),
+    grab(c_text, 'static bool en75_ppe_clear_hw_locked(', 'static inline u32 en75_ppe_pack_check('),
+    grab(c_text, 'bool en75_whnat_lookup(', '/* Mangle (NAT/MAC'),
+    grab(c_text, 'static bool en75_ppe_remove_flow(', 'static int en75_ppe_flow_stats('),
 ])
 (work / 'ppe_rc6.h').write_text(snippet, encoding='utf-8')
 PY
@@ -101,6 +106,7 @@ struct rcu_head { int dummy; };
 #define FIELD_PREP(mask, val) (((u32)(val) << 28) & (mask))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define likely(x) (x)
 #define unlikely(x) (x)
 #define dma_wmb() ((void)0)
 #define ether_addr_equal(a, b) (!memcmp((a), (b), 6))
@@ -166,10 +172,14 @@ static void hlist_add_head(struct hlist_node *n, struct hlist_head *h) {
     h->first = n;
     n->pprev = &h->first;
 }
-static void hlist_del(struct hlist_node *n) {
+static void hlist_del_rcu(struct hlist_node *n) {
     if (n->next) n->next->pprev = n->pprev;
     *n->pprev = n->next;
 }
+#define hlist_for_each_entry_rcu(pos, head, member) \
+    for ((pos) = (assert(rcu_depth > 0), (head)->first) ? (struct en75_flow_entry *)((char *)(head)->first - __builtin_offsetof(struct en75_flow_entry, member)) : NULL; \
+         (pos); \
+         (pos) = (pos)->member.next ? (struct en75_flow_entry *)((char *)(pos)->member.next - __builtin_offsetof(struct en75_flow_entry, member)) : NULL)
 #define hlist_for_each_entry_safe(pos, n, head, member) \
     for ((pos) = (head)->first ? (struct en75_flow_entry *)((char *)(head)->first - __builtin_offsetof(struct en75_flow_entry, member)) : NULL; \
          (pos) && ((n) = (pos)->member.next, 1); \
@@ -178,23 +188,35 @@ static void hlist_del(struct hlist_node *n) {
 enum en75_whnat_dir { EN75_WIRED, EN75_WIFI_UP, EN75_WIFI_DOWN };
 struct en75_foe_entry {
     u32 ib1;
-    struct { struct { u16 vlan1; u8 dmac[6]; } l2; } ipv4;
+    struct {
+        struct { u32 sip, dip; u16 sport, dport; } orig;
+        struct { u16 vlan1; u8 dmac[6]; } l2;
+    } ipv4;
 };
 struct en75_flow_entry {
-    int node;
     struct hlist_node bucket_node;
-    struct rcu_head rcu;
-    unsigned long cookie;
-    struct en75_foe_entry data;
-    enum en75_whnat_dir dir;
+    u8 dir;
     u8 whnat_slot;
+    u16 whnat_vid;
+    u8 whnat_dmac[6];
+    u16 sw_bucket;
     u16 hw_hash;
+    unsigned long cookie;
+    int node;
+    struct en75_foe_entry data;
+    struct rcu_head rcu;
 };
+_Static_assert(__builtin_offsetof(struct en75_flow_entry, whnat_dmac) + 6 <= 32, "single cache line");
 struct en75_ppe_stats {
     u64 flow_del, cache_flush, cache_flush_timeout, cache_flush_batched;
     u64 cache_flush_ns_total, cache_flush_ns_max;
 };
-struct en75_whnat { atomic_t lock_contended; };
+struct en75_whnat { u32 down_flows, up_flows; atomic_t lock_contended; };
+static u16 en75_foe_sw_bucket(const struct en75_foe_entry *e) { return e->ipv4.orig.sport & (EN75_PPE_SW_BUCKETS - 1); }
+static bool en75_foe_tuple_match(const struct en75_foe_entry *a, const struct en75_foe_entry *b) {
+    return a->ipv4.orig.sip == b->ipv4.orig.sip && a->ipv4.orig.dip == b->ipv4.orig.dip &&
+           a->ipv4.orig.sport == b->ipv4.orig.sport && a->ipv4.orig.dport == b->ipv4.orig.dport;
+}
 struct en75_ppe {
     void *dev;
     u8 *ppe_base;
@@ -222,24 +244,31 @@ int main(void) {
     u8 mac_ok[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01};
     u8 mac_bad[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02};
 
-    /* 1. RC.6 Lockless RCU en75_whnat_match_down + VID roam isolation: ZERO spinlocks */
+    /* 1. Lockless RCU en75_whnat_match_down + en75_whnat_lookup: ZERO spinlocks */
     struct en75_flow_entry *e0 = calloc(1, sizeof(*e0));
     e0->dir = EN75_WIFI_DOWN;
     e0->whnat_slot = 0;
     e0->hw_hash = 3;
-    e0->data.ipv4.l2.vlan1 = 0xe02;
-    memcpy(e0->data.ipv4.l2.dmac, mac_ok, 6);
+    e0->whnat_vid = 0xe02;
+    memcpy(e0->whnat_dmac, mac_ok, 6);
+    e0->data.ipv4.orig.sip = 0x0a000001;
+    e0->data.ipv4.orig.dip = 0x0a000002;
+    e0->data.ipv4.orig.sport = 443;
+    e0->data.ipv4.orig.dport = 54321;
     ppe.owner[3] = e0;
     ppe.foe_table[3].ib1 = FIELD_PREP(EN75_FOE_IB1_STATE, EN75_FOE_STATE_BIND);
-    hlist_add_head(&e0->bucket_node, &ppe.sw_buckets[0]);
+    hlist_add_head(&e0->bucket_node, &ppe.sw_buckets[en75_foe_sw_bucket(&e0->data)]);
     ppe.active_flows = 1;
+    ppe.wifi.down_flows = 1;
 
     assert(en75_whnat_match_down(&ppe, 3, mac_ok, 0xe02));
     assert(!en75_whnat_match_down(&ppe, 3, mac_ok, 0xe03)); /* wrong band VID rejected */
     assert(!en75_whnat_match_down(&ppe, 3, mac_bad, 0xe02));
     assert(!en75_whnat_match_down(&ppe, EN75_PPE_ENTRIES, mac_ok, 0xe02));
+    assert(en75_whnat_lookup(&ppe, &e0->data, EN75_WIFI_DOWN));
+    assert(!en75_whnat_lookup(&ppe, &e0->data, EN75_WIFI_UP));
     assert(spinlock_calls == 0);
-    assert(rcu_read_calls == 3 && rcu_depth == 0);
+    assert(rcu_read_calls == 5 && rcu_depth == 0);
 
     /* 2. Per-slot flush isolates slot 0 from slot 1, then full flush clears slot 1 */
     struct en75_flow_entry *e1 = calloc(1, sizeof(*e1));
@@ -250,17 +279,19 @@ int main(void) {
     ppe.foe_table[4].ib1 = FIELD_PREP(EN75_FOE_IB1_STATE, EN75_FOE_STATE_BIND);
     hlist_add_head(&e1->bucket_node, &ppe.sw_buckets[1]);
     ppe.active_flows++;
+    ppe.wifi.down_flows++;
 
     struct en75_flow_entry *e2 = calloc(1, sizeof(*e2));
     e2->dir = EN75_WIFI_DOWN;
     e2->whnat_slot = 1;
     e2->hw_hash = 5;
-    e2->data.ipv4.l2.vlan1 = 0xe03;
-    memcpy(e2->data.ipv4.l2.dmac, mac_ok, 6);
+    e2->whnat_vid = 0xe03;
+    memcpy(e2->whnat_dmac, mac_ok, 6);
     ppe.owner[5] = e2;
     ppe.foe_table[5].ib1 = FIELD_PREP(EN75_FOE_IB1_STATE, EN75_FOE_STATE_BIND);
     hlist_add_head(&e2->bucket_node, &ppe.sw_buckets[2]);
     ppe.active_flows++;
+    ppe.wifi.down_flows++;
 
     struct en75_flow_entry *wired = calloc(1, sizeof(*wired));
     wired->dir = EN75_WIRED;
@@ -273,12 +304,14 @@ int main(void) {
     fake_step_ns = 1200;
     en75_whnat_flush_slot(&ppe, 0);
     assert(hw_flush_calls == 1 && kfree_rcu_calls == 2);
+    assert(ppe.wifi.down_flows == 1);
     assert(!ppe.owner[3] && !ppe.owner[4] && ppe.owner[5] == e2 && ppe.owner[8] == wired);
     assert(en75_whnat_match_down(&ppe, 5, mac_ok, 0xe03)); /* slot 1 unaffected! */
     assert(ppe.stats.cache_flush_batched == 1);
 
     en75_whnat_flush(&ppe);
     assert(hw_flush_calls == 2 && kfree_rcu_calls == 3);
+    assert(ppe.wifi.down_flows == 0);
     assert(ppe.stats.cache_flush == 2);
     assert(ppe.stats.cache_flush_batched == 1);
     assert(ppe.stats.cache_flush_timeout == 0);

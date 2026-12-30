@@ -54,6 +54,9 @@ if [[ -f "$tree/package/kernel/econet-eth/patches/14-econet-eth-recheck-bridge-o
     mt76_dirs=("$(dirname "$kernel_dir")"/mt76-*)
     [[ ${#mt76_dirs[@]} -eq 1 && -d "${mt76_dirs[0]}" ]]
     python3 -B "$root/tests/test_mt76_reload.py" "${mt76_dirs[0]}"
+    if [[ -f "$tree/package/kernel/mt76/patches/909-mt76-mips-dma-fastpath-and-tx-cleanup-batch.patch" ]]; then
+        sh "$root/tests/test_mt76_dma_opt.sh" "${mt76_dirs[0]}"
+    fi
 fi
 if [[ -f "$tree/package/kernel/econet-eth/patches/15-econet-eth-qdma-rx-refill.patch" ]]; then
     out="$root/cikti/rc6-qdma/$variant"
@@ -63,6 +66,10 @@ fi
 if [[ -f "$tree/package/kernel/econet-eth/patches/16-econet-eth-whnat-direct-tx.patch" ]]; then
     out="$root/cikti/rc6-direct/$variant"
     name="vc220-g3u-v2-rc6-direct-$variant"
+fi
+if [[ -f "$tree/package/kernel/econet-eth/patches/17-econet-eth-whnat-hotpath-opt.patch" ]]; then
+    out="$root/cikti/rc6-fastpath/$variant"
+    name="vc220-g3u-v2-rc6-fastpath-$variant"
 fi
 if [[ $variant == dsl ]]; then
     cmp "$root/overlay/package/kernel/ecnt-dmt-612/ecnt_dmt_wrapper.c" \

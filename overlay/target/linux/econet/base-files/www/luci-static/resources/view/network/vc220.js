@@ -601,8 +601,12 @@ return view.extend({
 			const totalPkts = (stats.whnat_down || 0) + (stats.whnat_dropped || 0);
 			const dropPct = totalPkts > 0 ? 100 * (stats.whnat_dropped || 0) / totalPkts : NaN;
 			set('whnat_drop_pct', Number.isFinite(dropPct) ? number(dropPct, 3, ' %') : '—');
-			set('mean', number(stats.whnat_batches > 0 ? stats.whnat_batched / stats.whnat_batches : NaN, 2));
-			set('lock_contended', stats.whnat_rcu ? 'RCU (kilitsiz)' : number(stats.whnat_lock_contended));
+			set('mean', stats.whnat_direct ?
+				('Doğrudan TX' + (stats.whnat_fastpath ? ' · Fastpath' : '')) :
+				number(stats.whnat_batches > 0 ? stats.whnat_batched / stats.whnat_batches : NaN, 2));
+			set('lock_contended', stats.whnat_rcu ?
+				('RCU (kilitsiz)' + (stats.whnat_ipv6 ? ' · IPv6 açık' : '')) :
+				number(stats.whnat_lock_contended));
 			set('flows', number(stats.active_flows));
 			set('foe', number(stats.tb_used) + ' / ' + number(stats.foe_entries));
 			for (const [ id, flag ] of [ [ 'ppe', stats.enabled ], [ 'qdma', stats.whnat_qdma ] ])

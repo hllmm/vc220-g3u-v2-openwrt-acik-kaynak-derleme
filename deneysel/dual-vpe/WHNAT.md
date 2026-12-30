@@ -1,5 +1,28 @@
 # VC220-G3u v2 üzerinde deneysel WHNAT
 
+## MIPS 34Kc sıcak yol optimizasyonu (Yama 17, `whnat_fastpath=1`)
+
+[17 numaralı yama](../../overlay/package/kernel/econet-eth/patches/17-econet-eth-whnat-hotpath-opt.patch), 16 numaralı doğrudan gönderim yolunun MIPS32r2 makine kodu incelemesinde tespit edilen sıcak yol darboğazlarını paket mantığını ve debugfs ABI’sini bozmadan kaldırır (`/sys/kernel/debug/econet_eth_ppe/stats` içinde `whnat_fastpath : 1`):
+
+- **Donanım bölmesi (`divu`) ve boş MMIO kaldırımı:** `en75_qdma_rx_process()`, `en75_fill_rx_queue()`, `en75_rx_kick()` ve `en75_poll_tx_complete()` içindeki `% ndesc` / `% size` işlemleri dallanmalı halka sarmasıyla değiştirildi (`en75_ring_next`/`en75_ring_prev`); boş veya 0-tahsisli RX refill turlarında gereksiz `dma_wmb()` ve önbelleksiz `rx_cpui` MMIO yazımı atlanır.
+- **Satır içi ve tek önbellek satırlı WHNAT RX:** `en75_flow_entry` sıcak alanları (`dir`, `whnat_vid`, `whnat_dmac`) ilk 32 baytlık L1 önbellek satırına toplandı ve `en75_whnat_match_down()` satır içi (`static inline`) yapıldı. `en75_whnat_rx()` içinde softirq içi yinelenen `rcu_read_lock_bh()`/`__local_bh_enable_ip`, `memmove()` ve `skb_pull()` çağrıları kaldırıldı; indirme hızlı yolunda kalan tek fonksiyon çağrısı `__dev_queue_xmit()` oldu.
+- **Kilitsiz RCU `sw_buckets` ve aktif akış kısa devresi:** `sw_buckets` listesi `hlist_*_rcu` yapısına geçirildi; `en75_whnat_lookup()` ve debugfs `entries` okuması sıfır spinlock ile çalışır. `down_flows` / `up_flows` sayaçlarıyla aktif akış yoksa yazılım ayrıştırması atlanır.
+- **NAPI-yerel + per-CPU 64-bit sayaçlar ve `hash_32`:** Paket başına `LL/SC` (`atomic_inc`) yerine NAPI turu sonunda tek seferde per-CPU `u64_stats` güncellemesi yapılır (32-bit işaretli taşma da giderildi). PPE L4 akış özetinde ~25 komutluk `jhash_1word()` yerine 3 komutluk `hash_32()` kullanılır.
+
+## TX tamamlama birleştirme, VDSL VLAN ve isteğe bağlı IPv6 + MT76 DMA (Yama 18 & 909)
+
+- **[18 numaralı yama](../../overlay/package/kernel/econet-eth/patches/18-econet-eth-tx-batch-vdsl-and-ipv6-whnat.patch):**
+  - **QDMA TX tamamlama birleştirme:** `en75_poll_tx_complete()` ardışık aynı halka tamamlamaları için `q->lock_bh` kilidini, `atomic_sub(&q->inflight)` güncellemesini ve BQL hesabını 32 pakete kadar tek kilit penceresinde toplar; `napi_consume_skb()` çağrılarını kilit dışında çalıştırır (Ethernet/VDSL TX ve `whnat_qdma=1` yükleme yoluna doğrudan fayda sağlar).
+  - **VDSL2 / PTM VLAN uyumu:** `en75_whnat_wired_input()` DSA/port kontrolünden önce VLAN üst aygıtını (`is_vlan_dev` → `vlan_dev_real_dev`) açarak `eth1.35` (VDSL2 PTM) ve `wan.35` giriş akışlarının PPE portlarına sorunsuz eşlenmesini sağlar.
+  - **İsteğe bağlı IPv6 5-tuple WHNAT indirme (`whnat_ipv6=0`):** Varsayılan kapalı, çalışma zamanında `/sys/module/econet_eth/parameters/whnat_ipv6` üzerinden (`0644`) açılabilir; IPv4 sıcak yoluna ek çağrı eklemeden (`en75_whnat_rx` 32B yığın çerçevesini korur) `whnat_ipv6 : 0|1` bilgisini debugfs üzerinden raporlar.
+- **[MT76 909 numaralı yama](../../overlay/package/kernel/mt76/patches/909-mt76-mips-dma-fastpath-and-tx-cleanup-batch.patch):**
+  - CPU1 tarafındaki `mt76` DMA sıcak yollarında (`dma.c`, `tx.c`) ~35 çevrimlik MIPS donanım bölmesini (`% q->ndesc`) dallanmasız `mt76_dma_next_idx()` ile değiştirir (`dma.o`/`tx.o` içinde 0 `div`/`divu`).
+  - `mt76_dma_tx_cleanup()` boş TX kuyruklarında (`!flush && !READ_ONCE(q->queued)`) `cleanup_lock` ve önbelleksiz PCIe `dma_idx` MMIO okumasını atlar; token tabanlı MT7663 veri TX (`!entry.skb`) tamamlamalarını 32 çerçeveye kadar tek `q->lock` alımında birleştirir.
+- **Canlı VC220-G3u v2 doğrulaması (DSL çift-VPE imajı, 5 GHz `phy1-ap0`, 12 sn eşzamanlı CacheFly + OVH A/B):**
+  - **WHNAT kapalı (Yama 17+18+909):** `102,39 Mbit/s`, CPU0 `%34,3` (SoftIRQ `%32,5`), CPU1 `%67,1` (SoftIRQ `%25,9`), toplam CPU **`%50,6`** (`rx_unbind_rate +100.562`).
+  - **WHNAT açık (Yama 17+18+909):** `102,34 Mbit/s`, CPU0 `%30,4` (SoftIRQ `%27,6`), CPU1 `%52,5` (SoftIRQ `%7,8`), toplam CPU **`%40,9`** (`whnat_down +99.877`, 8.323 pkt/sn, `whnat_dropped=0`, `cache_flush_timeout=0`, `rx_unbind_rate +1.224`).
+  - Ethernet kablolu indirmede (`100,97 Mbit/s`, 3 akış): toplam CPU **`%3,7`** (CPU0 `%3,0`, CPU1 `%4,3`, %100 donanımsal PPE HWNAT).
+
 ## RC.6 doğrudan gönderim denemesi
 
 [16 numaralı yama](../../overlay/package/kernel/econet-eth/patches/16-econet-eth-whnat-direct-tx.patch) ile QDMA alım işleyicisi, indirme paketlerini NAPI turu bitene kadar biriktirmeden ilgili Wi-Fi arayüzüne teslim eder. Arayüz, VID ve iletim durumu RCU okuma bölgesinde denetlenir. Her paket için `dev_queue_xmit()` bir kez çağrılır. 15 numaralı QDMA tampon düzeltmesi ve PPE önbellek temizleme davranışı korunur.

@@ -1,0 +1,161 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] wifi: mt76: optimize MIPS DMA ring wrap and batch TX cleanup
+
+On MIPS 34Kc (EN751221), signed 32-bit division (% q->ndesc) takes ~35 cycles
+and is executed on every TX/RX DMA descriptor enqueue, dequeue, and completion.
+Additionally, mt7615_mac_tx_free() invokes mt76_dma_tx_cleanup() across 5 TX
+queues on every TX-free event even when 4 queues are empty, and token-based
+MT7663 data TX descriptors (!entry.skb) acquire q->lock once per descriptor.
+
+1. Replace (idx + 1) % q->ndesc in DMA RX/TX hot paths with branchless
+   mt76_dma_next_idx().
+2. Short-circuit mt76_dma_tx_cleanup() when !flush && !READ_ONCE(q->queued),
+   avoiding cleanup_lock and uncached PCIe dma_idx MMIO reads on idle queues.
+3. Batch consecutive !entry.skb TX completions (up to 32 per lock window) into
+   a single q->lock acquisition while keeping entry.skb and flush semantics
+   unchanged.
+
+--- a/mt76.h
++++ b/mt76.h
+@@ -1971,6 +1971,12 @@
+ 			      struct mt76_power_limits *dest,
+ 			      s8 target_power);
+ 
++static inline int mt76_dma_next_idx(int idx, int ndesc)
++{
++	idx++;
++	return unlikely(idx >= ndesc) ? 0 : idx;
++}
++
+ static inline bool mt76_queue_is_rx(struct mt76_dev *dev, struct mt76_queue *q)
+ {
+ 	int i;
+--- a/dma.c
++++ b/dma.c
+@@ -300,7 +300,7 @@
+ 	entry->buf = data;
+ 	entry->wcid = 0xffff;
+ 	entry->skip_buf1 = true;
+-	q->head = (q->head + 1) % q->ndesc;
++	q->head = mt76_dma_next_idx(q->head, q->ndesc);
+ 	q->queued++;
+ 
+ 	return idx;
+@@ -325,7 +325,7 @@
+ 		u32 buf0 = buf[0].addr, buf1 = 0;
+ 
+ 		idx = q->head;
+-		next = (q->head + 1) % q->ndesc;
++		next = mt76_dma_next_idx(q->head, q->ndesc);
+ 
+ 		desc = &q->desc[idx];
+ 		entry = &q->entry[idx];
+@@ -365,7 +365,7 @@
+ 		WRITE_ONCE(desc->ctrl, cpu_to_le32(ctrl));
+ 
+ 		q->head = next;
+-		q->queued++;
++		WRITE_ONCE(q->queued, q->queued + 1);
+ 	}
+ 
+ 	q->entry[idx].txwi = txwi;
+@@ -407,33 +407,62 @@
+ }
+ 
+ static void
++mt76_dma_tx_cleanup_commit(struct mt76_queue *q, int tail, int done)
++{
++	spin_lock_bh(&q->lock);
++	q->tail = tail;
++	WRITE_ONCE(q->queued, q->queued - done);
++	spin_unlock_bh(&q->lock);
++}
++
++static void
+ mt76_dma_tx_cleanup(struct mt76_dev *dev, struct mt76_queue *q, bool flush)
+ {
+ 	struct mt76_queue_entry entry;
+-	int last;
++	int last, tail, done = 0;
+ 
+ 	if (!q || !q->ndesc)
+ 		return;
+ 
++	if (!flush && !READ_ONCE(q->queued))
++		return;
++
+ 	spin_lock_bh(&q->cleanup_lock);
++	tail = q->tail;
+ 	if (flush)
+ 		last = -1;
+ 	else
+ 		last = Q_READ(q, dma_idx);
+ 
+-	while (q->queued > 0 && q->tail != last) {
+-		mt76_dma_tx_cleanup_idx(dev, q, q->tail, &entry);
+-		mt76_npu_txdesc_cleanup(q, q->tail);
+-		mt76_queue_tx_complete(dev, q, &entry);
++	while (READ_ONCE(q->queued) - done > 0 && tail != last) {
++		mt76_dma_tx_cleanup_idx(dev, q, tail, &entry);
++		mt76_npu_txdesc_cleanup(q, tail);
++		if (entry.skb) {
++			if (done) {
++				mt76_dma_tx_cleanup_commit(q, tail, done);
++				done = 0;
++			}
++			mt76_queue_tx_complete(dev, q, &entry);
++			tail = q->tail;
++		} else {
++			tail = mt76_dma_next_idx(tail, q->ndesc);
++			done++;
++			if (done == 32) {
++				mt76_dma_tx_cleanup_commit(q, tail, done);
++				done = 0;
++			}
++		}
+ 
+ 		if (entry.txwi) {
+ 			if (!(dev->drv->drv_flags & MT_DRV_TXWI_NO_FREE))
+ 				mt76_put_txwi(dev, entry.txwi);
+ 		}
+ 
+-		if (!flush && q->tail == last)
++		if (!flush && tail == last)
+ 			last = Q_READ(q, dma_idx);
+ 	}
++	if (done)
++		mt76_dma_tx_cleanup_commit(q, tail, done);
+ 	spin_unlock_bh(&q->cleanup_lock);
+ 
+ 	if (flush) {
+@@ -443,7 +472,7 @@
+ 		spin_unlock_bh(&q->lock);
+ 	}
+ 
+-	if (!q->queued)
++	if (!READ_ONCE(q->queued))
+ 		wake_up(&dev->tx_wait);
+ }
+ 
+@@ -597,7 +626,7 @@
+ 			return NULL;
+ 	}
+ done:
+-	q->tail = (q->tail + 1) % q->ndesc;
++	q->tail = mt76_dma_next_idx(q->tail, q->ndesc);
+ 	q->queued--;
+ 
+ 	return mt76_dma_get_buf(dev, q, idx, len, info, more, drop, flush);
+--- a/tx.c
++++ b/tx.c
+@@ -902,8 +902,8 @@
+ 		dev->drv->tx_complete_skb(dev, e);
+ 
+ 	spin_lock_bh(&q->lock);
+-	q->tail = (q->tail + 1) % q->ndesc;
+-	q->queued--;
++	q->tail = mt76_dma_next_idx(q->tail, q->ndesc);
++	WRITE_ONCE(q->queued, q->queued - 1);
+ 	spin_unlock_bh(&q->lock);
+ }
+ EXPORT_SYMBOL_GPL(mt76_queue_tx_complete);

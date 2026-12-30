@@ -9,8 +9,14 @@ cp "$base/econet_qdma.c" "$tmp/"
 cd "$tmp"
 fix="$here/../overlay/package/kernel/econet-eth/patches/15-econet-eth-qdma-rx-refill.patch"
 direct="$here/../overlay/package/kernel/econet-eth/patches/16-econet-eth-whnat-direct-tx.patch"
-# Isolate the QDMA file from the four-file patch and undo it before 15.
+opt="$here/../overlay/package/kernel/econet-eth/patches/17-econet-eth-whnat-hotpath-opt.patch"
+txbatch="$here/../overlay/package/kernel/econet-eth/patches/18-econet-eth-tx-batch-vdsl-and-ipv6-whnat.patch"
+# Isolate econet_qdma.c from multi-file patches and undo them before 15.
 sed -n '/^--- a\/econet_qdma.c$/,/^--- a\/econet_whnat.c$/{ /^--- a\/econet_whnat.c$/!p; }' "$direct" > direct.patch
+sed -n '/^--- a\/econet_qdma.c$/,/^--- a\/econet_whnat.c$/{ /^--- a\/econet_whnat.c$/!p; }' "$opt" > opt.patch
+sed -n '/^--- a\/econet_qdma.c$/,/^--- a\/econet_whnat.c$/{ /^--- a\/econet_whnat.c$/!p; }' "$txbatch" > txbatch.patch
+patch -R -s --batch --fuzz=0 -p1 < txbatch.patch
+patch -R -s --batch --fuzz=0 -p1 < opt.patch
 patch -R -s --batch --fuzz=0 -p1 < direct.patch
 patch -R -s --batch --fuzz=0 -p1 < "$fix"
 cat > check.c <<'EOF'
@@ -19,6 +25,7 @@ cat > check.c <<'EOF'
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+typedef uint16_t u16;
 typedef uint32_t u32;
 #define N 8
 struct desc_info {u32 word;};
@@ -33,8 +40,10 @@ struct en75_q_rx {
 };
 struct en75_whnat_batch {int deliveries, duplicates;};
 static struct en75_whnat_batch b;
-#if DIRECT_TX
-#define process(q,n) en75_qdma_rx_process(q,n)
+#if FASTPATH
+struct en75_whnat_poll_stats {u32 down, ret, drop;};
+static struct en75_whnat_poll_stats wst;
+#define process(q,n) en75_qdma_rx_process(q,n,&wst)
 #else
 #define process(q,n) en75_qdma_rx_process(q,n,&b)
 #endif
@@ -59,13 +68,18 @@ static struct page *alloc_page(int *offset) {
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define FIELD_PREP(field,x) (x)
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define likely(x) (x)
+#define unlikely(x) (x)
 #define dma_wmb() ((void)0)
-#define en75_wreg(v,reg) (*(reg)=(v))
+static int cpui_writes;
+#define en75_wreg(v,reg) (cpui_writes++, *(reg)=(v))
 #define en75_rreg(reg) (*(reg))
 /* The real handler hands off the buffer and clears dma_addr on consumption. */
 static void en75_qdma_rx_process_one(struct en75_q_rx *q, u32 i,
                    enum dma_data_direction d
-#if !DIRECT_TX
+#if FASTPATH
+                   , struct en75_whnat_poll_stats *unused
+#else
                    , struct en75_whnat_batch *unused
 #endif
                    ) {
@@ -122,20 +136,29 @@ int main(int argc, char **argv) {
     grants=N;
     assert(process(&q,1)==1);
     assert(q.next_rx==3 && regs.rx_cpui==2);
+    cpui_writes=0;
     assert(process(&q,N)==0);
+    assert(cpui_writes==0); /* empty refill skips dma_wmb + uncached rx_cpui MMIO */
     assert(b.deliveries==5 && !b.duplicates);
     for (int i=0;i<N;i++) assert(q.entry[i].dma_addr!=0);
-    puts("Ring wrap with delayed refill, new arrivals and split budgets OK");
+    /* Zero-grant OOM on a new arrival also avoids spurious rx_cpui write. */
+    regs.rx_hwi=4; grants=0; cpui_writes=0;
+    assert(process(&q,1)==1 && cpui_writes==0 && q.next_rx==4 && regs.rx_cpui==2);
+    puts("Ring wrap with delayed refill, new arrivals, split budgets and empty-refill MMIO skip OK");
 }
 EOF
 for fixed in 0 1; do
     if [ "$fixed" = 1 ]; then
         patch -s --batch --fuzz=0 -p1 < "$fix"
         patch -s --batch --fuzz=0 -p1 < direct.patch
+        patch -s --batch --fuzz=0 -p1 < opt.patch
+        patch -s --batch --fuzz=0 -p1 < txbatch.patch
         cmp econet_qdma.c "$base/econet_qdma.c"
     fi
-    sed -n '/^static .* en75_fill_rx_queue(/,/^}/p
+    sed -n '/^static inline u32 en75_ring_next(/,/^}/p
+            /^static inline u32 en75_ring_prev(/,/^}/p
+            /^static .* en75_fill_rx_queue(/,/^}/p
             /^static int en75_qdma_rx_process(/,/^}/p' econet_qdma.c > tested.h
-    cc -DDIRECT_TX="$fixed" -std=gnu11 -O2 -Wall -Werror check.c -o check
+    cc -DFASTPATH="$fixed" -std=gnu11 -O2 -Wall -Werror check.c -o check
     ./check "$fixed"
 done

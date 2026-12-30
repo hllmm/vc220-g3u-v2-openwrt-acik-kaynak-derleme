@@ -339,7 +339,9 @@ if ucode and ucode.exists():
         '/proc/interrupts': ' 22:       1000        500  en751221-intc  22  qdma0_rx\n 24:        300        200  en751221-intc  24  mt7615e\n',
         '/sys/kernel/debug/econet_eth_ppe/stats':
             'whnat_down     : -1\nwhnat_batches  : 4\nwhnat_completed: 0\nflow_add : 5000000000\n'
-            'whnat_batched  : 13\nwhnat_lock_contended: 7\nwhnat_rcu      : 1\ncache_flush_timeout : 1\n'
+            'whnat_handed   : 5000000001\nwhnat_batched  : 13\nwhnat_lock_contended: 7\n'
+            'whnat_direct   : 1\nwhnat_rcu      : 1\nwhnat_fastpath : 1\nwhnat_ipv6     : 0\n'
+            'cache_flush_timeout : 1\n'
             'cache_flush_batched : 19\ncache_flush_ns_total: 25000\ncache_flush_ns_max  : 8000\n'
             'bind_ok : abc\nprivate : 100\n',
         '/sys/module/econet_eth/parameters/rx_defer_irqs': '2\n',
@@ -370,8 +372,9 @@ if ucode and ucode.exists():
     }, tc_sample)
     assert data['cpu'] == {c: {'total': 36, 'idle': 9, 'irq': 6, 'softirq': 7} for c in ('cpu0', 'cpu1')}
     assert data['stats'] == {
-        'whnat_down': 4294967295, 'whnat_batches': 4, 'whnat_completed': 0,
-        'whnat_batched': 13, 'whnat_lock_contended': 7, 'whnat_rcu': 1, 'flow_add': 5000000000,
+        'whnat_down': 4294967295, 'whnat_handed': 5000000001, 'whnat_batches': 4, 'whnat_completed': 0,
+        'whnat_batched': 13, 'whnat_lock_contended': 7, 'whnat_direct': 1, 'whnat_rcu': 1,
+        'whnat_fastpath': 1, 'whnat_ipv6': 0, 'flow_add': 5000000000,
         'cache_flush_timeout': 1, 'cache_flush_batched': 19,
         'cache_flush_ns_total': 25000, 'cache_flush_ns_max': 8000,
     }, data['stats']

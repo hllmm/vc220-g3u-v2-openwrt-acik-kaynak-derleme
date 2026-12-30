@@ -24,6 +24,7 @@ typedef uintptr_t dma_addr_t;
 #define FIELD_PREP(m,x) (x)
 #define atomic_inc(a) (++*(a))
 #define atomic_dec(a) (--*(a))
+#define atomic_sub(n,a) (*(a)-=(n))
 #define atomic_read(a) (*(a))
 #define get_etx_channel(m) 0
 #define get_etx_queue(m) 0
@@ -42,6 +43,7 @@ typedef uintptr_t dma_addr_t;
 #define is_desc_info_done(i) ((i)->word != 0)
 #define is_desc_info_dropped(i) false
 #define dev_kfree_skb_any(s) assert(!((s)->freed++))
+#define napi_consume_skb(s,b) do { assert(!held); (void)(b); assert(!((s)->freed++)); } while (0)
 union en75_irq_purpose { int index; };
 union irq_bit { int index; };
 #define IRQ_PURPOSE(t,s,i) ((union en75_irq_purpose){(i)})
@@ -75,7 +77,19 @@ struct en75_tx_doneq {
     int size;
     u32 q[N];
 };
-struct en75_ppe { struct { int completed; } wifi; };
+struct en75_whnat_poll_stats { u32 down, ret, drop; };
+struct en75_ppe { struct { int completed, completed_commits, down, poll_commits; } wifi; };
+static void en75_whnat_stats_commit(struct en75_ppe *ppe,
+                                    const struct en75_whnat_poll_stats *st)
+{
+    ppe->wifi.down += st->down;
+    ppe->wifi.poll_commits++;
+}
+static void en75_whnat_add_completed(struct en75_ppe *ppe, u32 n)
+{
+    ppe->wifi.completed += n;
+    ppe->wifi.completed_commits++;
+}
 struct eth { struct en75_ppe *ppe; };
 struct en75_qdma {
     struct en75_q_tx q_tx[QDMA_NUM_CHAINS];
@@ -90,9 +104,11 @@ struct en75_q_rx {
     struct chain *qchain_regs;
     u32 cpu_i, next_rx, ndesc;
 };
-static int map_error, processed, available, polls, held;
+static int map_error, processed, available, polls, held, lock_acquires;
 static void unlock(int **p) { assert(held && **p); held=**p=0; }
-static int *lock(int *p) { assert(!held && !*p); held=*p=1; return p; }
+static int *lock(int *p) { assert(!held && !*p); held=*p=1; lock_acquires++; return p; }
+static void spin_lock(int *p) { lock(p); }
+static void spin_unlock(int *p) { assert(held && *p); held=*p=0; }
 #define guard(type) int *scope_lock __attribute__((cleanup(unlock))) = lock
 #define lockdep_assert_held(p) assert(*(p) && held)
 #define netif_tx_stop_queue(q) do { assert(held); (q)->stopped=1; } while (0)
@@ -104,10 +120,12 @@ static void netdev_tx_completed_queue(struct netdev_queue *q,int count,int bytes
     q->bytes+=bytes; q->packets+=count; q->calls++;
     assert(q->bytes<=q->sent);
 }
-static int en75_qdma_rx_process(struct en75_q_rx *q,int budget)
+static int en75_qdma_rx_process(struct en75_q_rx *q, int budget,
+                                struct en75_whnat_poll_stats *wst)
 {
     int n=available<budget ? available : budget;
     available-=n; processed+=n; polls++;
+    wst->down += n;
     return n;
 }
 #include "path.h"
@@ -129,8 +147,10 @@ int main(void)
     assert(!en75_qdma_rx_napi_poll(&rx.napi,0) && !polls);
     available=128;
     assert(en75_qdma_rx_napi_poll(&rx.napi,128)==128 && processed==128 && !rx.napi.complete);
+    assert(ppe.wifi.down==128 && ppe.wifi.poll_commits==1);
     processed=0; available=3;
     assert(en75_qdma_rx_napi_poll(&rx.napi,128)==3 && processed==3 && rx.napi.complete==1);
+    assert(ppe.wifi.down==131 && ppe.wifi.poll_commits==2);
     done->qdma=&dma; done->size=N; done->regs=&regs;
     q->ndesc=N; q->freelist_tail=N-1; q->qchain_regs=&chain;
     for (int i=0;i<N;i++) {
@@ -161,9 +181,11 @@ int main(void)
     assert(!txq.stopped && txq.wakes==1 && !txq.calls && ppe.wifi.completed==1);
     for (int i=0;i<N-2;i++) done->q[i]=N-2-i;
     regs.state.len=N-2;
+    lock_acquires=0;
     assert(en75_poll_tx_complete(&done->napi,N)==N-2);
+    assert(lock_acquires==2); /* 62 completions batched into 2x 32-skb lock windows */
     assert(!q->inflight && txq.calls==1 && txq.packets==32 && txq.bytes==bytes);
-    assert(ppe.wifi.completed==N-33 && !held && done->napi.complete==1);
+    assert(ppe.wifi.completed==N-33 && ppe.wifi.completed_commits==2 && !held && done->napi.complete==1);
     for (int i=0;i<N-1;i++) assert(frames[i].freed==1);
     assert(!frames[N-1].freed);
 }

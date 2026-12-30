@@ -15,7 +15,8 @@ const ppe_fields = [
 	'cache_flush_ns_max',
 	'whnat_enabled', 'whnat_qdma', 'whnat_handed', 'whnat_completed',
 	'whnat_returned', 'whnat_down', 'whnat_batches', 'whnat_batched',
-	'whnat_fallback', 'whnat_dropped', 'whnat_lock_contended', 'whnat_rcu'
+	'whnat_fallback', 'whnat_dropped', 'whnat_lock_contended', 'whnat_rcu',
+	'whnat_direct', 'whnat_fastpath', 'whnat_ipv6'
 ];
 
 const signed_whnat_fields = [

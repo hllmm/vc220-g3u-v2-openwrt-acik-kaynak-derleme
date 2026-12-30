@@ -187,7 +187,14 @@ async function test() {
 	assert.match(text(root), /aa:bb:cc:dd:ee:ff/);
 
 	response = sample(16, 80);
+	response.stats.whnat_direct = 1;
+	response.stats.whnat_fastpath = 1;
+	response.stats.whnat_ipv6 = 1;
+	response.stats.whnat_batches = 0;
+	response.stats.whnat_batched = 0;
 	await tick();
+	assert.match(text(root), /Doğrudan TX · Fastpath/);
+	assert.match(text(root), /RCU \(kilitsiz\) · IPv6 açık/);
 	const sparks = walk(root, n => n.attrs?.class === 'vc220-spark');
 	assert.equal(sparks.length, 6);
 	assert.match(sparks[0].innerHTML, /<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);

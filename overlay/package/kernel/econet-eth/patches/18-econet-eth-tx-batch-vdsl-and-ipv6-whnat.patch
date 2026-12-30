@@ -1,0 +1,379 @@
+Subject: [PATCH] net: econet: batch TX completion, resolve VLAN ingress for VDSL, add opt-in IPv6 WHNAT
+
+1. Batch QDMA TX completion locking (q->lock_bh), inflight atomic_sub, and
+   BQL completion across consecutive completions on the same TX ring, and
+   defer skb freeing outside the lock via napi_consume_skb() (benefits both
+   Ethernet/VDSL TX and whnat_qdma=1 Wi-Fi upload TX).
+2. Unwrap VLAN upper devices in en75_whnat_wired_input() before DSA/port
+   checks for VDSL PTM (eth1.35) and WAN VLAN (wan.35) resilience.
+3. Add opt-in IPv6 5-tuple WHNAT download support gated behind the runtime
+   module parameter whnat_ipv6 (default 0, 0644), sharing the single-cache-line
+   en75_whnat_match_down() path and reporting whnat_ipv6 in debugfs stats.
+
+--- a/econet_ppe.h
++++ b/econet_ppe.h
+@@ -348,7 +348,14 @@
+ 	bool enabled;
+ };
+ 
++extern bool en75_whnat_ipv6;
++
+ bool en75_ppe_is_enabled(void);
++
++static inline bool en75_whnat_ipv6_enabled(void)
++{
++	return READ_ONCE(en75_whnat_ipv6);
++}
+ struct en75_ppe *en75_ppe_init(struct device *dev,
+ 			       void __iomem *fe_base,
+ 			       void __iomem *ppe_base,
+--- a/econet_ppe.c
++++ b/econet_ppe.c
+@@ -42,6 +42,11 @@
+ module_param(ppe_bind_rate, uint, 0444);
+ MODULE_PARM_DESC(ppe_bind_rate, "PPE akis baglama esigi (pkt/s, varsayilan 3)");
+ 
++/* Deneysel IPv6 WHNAT indirme hizlandirmasi (varsayilan kapali, canli degistirilebilir) */
++bool en75_whnat_ipv6;
++module_param_named(whnat_ipv6, en75_whnat_ipv6, bool, 0644);
++MODULE_PARM_DESC(whnat_ipv6, "EN751221 IPv6 5-tuple WHNAT indirme destegini ac (varsayilan 0)");
++
+ /* Eslesmeyen FOE yuvasini yeniden tarama araligi (~500 ms) */
+ #define EN75_PPE_CHECK_INTERVAL		max_t(int, 1, HZ / 2)
+ 
+@@ -522,6 +527,8 @@
+ 	in = dev_get_by_index_rcu(&init_net, iif);
+ 	if (!in)
+ 		return false;
++	if (is_vlan_dev(in))
++		in = vlan_dev_real_dev(in);
+ #if IS_ENABLED(CONFIG_NET_DSA)
+ 	if (dsa_user_dev_check(in)) {
+ 		struct dsa_port *dp = dsa_port_from_netdev(in);
+@@ -685,8 +692,10 @@
+ 
+ 	/* Only nft flowtable callbacks may nominate a wireless interface.
+ 	 * Do not infer a Wi-Fi destination from a bridge name or MAC alone.
++	 * IPv6 WHNAT download is opt-in via whnat_ipv6=1.
+ 	 */
+-	if (ft && !is_ipv6 && flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
++	if (ft && (!is_ipv6 || en75_whnat_ipv6_enabled()) &&
++	    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
+ 		flow_rule_match_meta(rule, &meta);
+ 		if (meta.mask->ingress_ifindex == ~0U)
+ 			iif = meta.key->ingress_ifindex;
+@@ -704,7 +713,7 @@
+ 				whnat_slot = i;
+ 				break;
+ 			}
+-			if (iif == vif->ifindex && ppe->wifi.upstream &&
++			if (!is_ipv6 && iif == vif->ifindex && ppe->wifi.upstream &&
+ 			    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN) &&
+ 			    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN)) {
+ 				dir = EN75_WIFI_UP;
+@@ -746,8 +755,8 @@
+ 	if (dir != EN75_WIRED) {
+ 		if (ctx.dec_ttl)
+ 			foe.ib1 |= EN75_FOE_IB1_BIND_TTL;
+-		/* High byte of the v1 data word (offset 40, BE). */
+-		if (dp != ETX_FPORT_QDMA1_HWF)
++		/* High byte of the IPv4 v1 data word (offset 40, BE). */
++		if (!is_ipv6 && dp != ETX_FPORT_QDMA1_HWF)
+ 			foe.ipv4.resv[8] = dp + 6;
+ 	}
+ 
+@@ -768,9 +777,11 @@
+ 
+ 	en75_foe_fill_l2(&foe, &ctx, is_ipv6);
+ 	if (dir == EN75_WIFI_DOWN) {
++		struct en75_foe_l2_info *l2 = is_ipv6 ? &foe.ipv6.l2 : &foe.ipv4.l2;
++
+ 		/* EN751221 BSWAP: native BE halfwords, etype in bits 31:16. */
+-		foe.ipv4.l2.etype = EN75_WHNAT_ETYPE;
+-		foe.ipv4.l2.vlan1 = whnat_vid;
++		l2->etype = EN75_WHNAT_ETYPE;
++		l2->vlan1 = whnat_vid;
+ 		foe.ib1 |= FIELD_PREP(EN75_FOE_IB1_BIND_VLAN_LAYER, 1) |
+ 			   FIELD_PREP(EN75_FOE_IB1_BIND_VPM, EN75_FOE_VPM_8100);
+ 	}
+@@ -1110,6 +1121,7 @@
+ 	seq_printf(m, "whnat_lock_contended: %d\n", atomic_read(&wifi->lock_contended));
+ 	seq_printf(m, "whnat_rcu      : 1\n");
+ 	seq_printf(m, "whnat_fastpath : 1\n");
++	seq_printf(m, "whnat_ipv6     : %d\n", en75_whnat_ipv6_enabled());
+ 	seq_printf(m, "enabled        : %d\n", ppe->enabled);
+ 	seq_printf(m, "wan_dp         : %u\n", ppe_wan_dp);
+ 	seq_printf(m, "foe_entries    : %u\n", EN75_PPE_ENTRIES);
+@@ -1177,9 +1189,20 @@
+ 				   (ib1 & EN75_FOE_IB1_BIND_PPPOE) ? e->ipv4.l2.pppoe_id : 0,
+ 				   FIELD_GET(EN75_FOE_IB1_BIND_TS, ib1), path);
+ 		} else {
+-			seq_printf(m, "[%04x] %s type=%u ib1=0x%08x dp=%lu\n",
++			const char *path = "";
++
++			if (state == EN75_FOE_STATE_BIND) {
++				struct en75_flow_entry *own;
++
++				rcu_read_lock();
++				own = rcu_dereference(ppe->owner[i]);
++				if (own && own->dir == EN75_WIFI_DOWN)
++					path = " whnat=down";
++				rcu_read_unlock();
++			}
++			seq_printf(m, "[%04x] %s type=%u ib1=0x%08x dp=%lu%s\n",
+ 				   i, state_str[state], ptype, ib1,
+-				   FIELD_GET(EN75_FOE_IB2_DP, e->ipv6.ib2));
++				   FIELD_GET(EN75_FOE_IB2_DP, e->ipv6.ib2), path);
+ 		}
+ 	}
+ 
+--- a/econet_qdma.c
++++ b/econet_qdma.c
+@@ -625,9 +625,21 @@
+ 	struct netdev_queue *txq;
+ 	unsigned int packets;
+ 	unsigned int bytes;
+-	bool reclaimed;
++	unsigned int reclaimed;
+ };
+ 
++#define EN75_TX_FREE_BATCH	32
++
++static inline void en75_tx_free_batch(struct sk_buff **skbs, unsigned int *cnt,
++				      int budget)
++{
++	unsigned int i, n = *cnt;
++
++	for (i = 0; i < n; i++)
++		napi_consume_skb(skbs[i], budget);
++	*cnt = 0;
++}
++
+ static void en75_bql_collect(struct en75_bql *bql, struct sk_buff *skb)
+ {
+ 	if (!bql->txq)
+@@ -655,9 +667,13 @@
+ static int en75_poll_tx_complete(struct napi_struct *napi, int budget)
+ {
+ 	struct en75_bql bql[QDMA_NUM_CHAINS] = {};
++	struct sk_buff *to_free[EN75_TX_FREE_BATCH];
+ 	struct qregs_doneq_state state;
+ 	struct en75_tx_doneq *done_q;
+ 	struct en75_qdma *qdma;
++	struct en75_q_tx *locked_q = NULL;
++	int locked_qid = -1;
++	unsigned int free_cnt = 0;
+ 	int id, irq_queued;
+ 	u32 done = 0, head, whnat_completed = 0;
+ 
+@@ -671,6 +687,9 @@
+ 		head %= done_q->size;
+ 	irq_queued = get_qregs_doneq_state_length(&state);
+ 
++	/* Hold q->lock_bh once across consecutive completions on the same TX
++	 * ring, batch atomic_sub(&q->inflight), and free skbs outside the lock.
++	 */
+ 	while (irq_queued > 0 && (!budget || done < budget)) {
+ 		u32 index, qid, val = done_q->q[head];
+ 		struct en75_q_tx_ent *e;
+@@ -698,7 +717,20 @@
+ 		if (WARN_ON_ONCE(index >= q->ndesc))
+ 			continue;
+ 
+-		guard(spinlock)(&q->lock_bh);
++		if (locked_q != q) {
++			if (locked_q) {
++				if (bql[locked_qid].reclaimed) {
++					atomic_sub(bql[locked_qid].reclaimed,
++						   &locked_q->inflight);
++					en75_bql_complete(locked_q, &bql[locked_qid], true);
++					bql[locked_qid] = (struct en75_bql){};
++				}
++				spin_unlock(&locked_q->lock_bh);
++			}
++			spin_lock(&q->lock_bh);
++			locked_q = q;
++			locked_qid = qid;
++		}
+ 
+ 		desc = q->desc[index];
+ 
+@@ -723,33 +755,43 @@
+ 		e->freelist_next = 0xffff;
+ 		q->entry[q->freelist_tail].freelist_next = index;
+ 		q->freelist_tail = index;
+-		atomic_dec(&q->inflight);
+-		bql[qid].reclaimed = true;
++		bql[qid].reclaimed++;
+ 
+ 		/* WHNAT descriptors have no netdev queue or BQL charge. */
+-		if (!skb->dev) {
++		if (!skb->dev)
+ 			whnat_completed++;
+-			dev_kfree_skb_any(skb);
+-			continue;
++		else
++			en75_bql_collect(&bql[qid], skb);
++
++		to_free[free_cnt++] = skb;
++		if (unlikely(free_cnt == ARRAY_SIZE(to_free))) {
++			atomic_sub(bql[locked_qid].reclaimed, &locked_q->inflight);
++			en75_bql_complete(locked_q, &bql[locked_qid], true);
++			bql[locked_qid] = (struct en75_bql){};
++			spin_unlock(&locked_q->lock_bh);
++			locked_q = NULL;
++			locked_qid = -1;
++			en75_tx_free_batch(to_free, &free_cnt, budget);
+ 		}
++	}
+ 
+-		en75_bql_collect(&bql[qid], skb);
+-		dev_kfree_skb_any(skb);
++	if (locked_q) {
++		if (bql[locked_qid].reclaimed) {
++			atomic_sub(bql[locked_qid].reclaimed, &locked_q->inflight);
++			en75_bql_complete(locked_q, &bql[locked_qid], true);
++			bql[locked_qid] = (struct en75_bql){};
++		}
++		spin_unlock(&locked_q->lock_bh);
+ 	}
+ 
++	if (free_cnt)
++		en75_tx_free_batch(to_free, &free_cnt, budget);
++
+ 	if (done) {
+ 		int i, len = done >> 7;
+ 
+ 		if (whnat_completed && qdma->eth->ppe)
+ 			en75_whnat_add_completed(qdma->eth->ppe, whnat_completed);
+-		for (i = 0; i < ARRAY_SIZE(bql); i++) {
+-			struct en75_q_tx *q = &qdma->q_tx[i];
+-
+-			if (!bql[i].reclaimed)
+-				continue;
+-			guard(spinlock)(&q->lock_bh);
+-			en75_bql_complete(q, &bql[i], true);
+-		}
+ 		for (i = 0; i < len; i++) {
+ 			en75_rreg(&qdma->regs->done_queue.pop_back);
+ 			en75_wreg(0x80U, &qdma->regs->done_queue.pop_back);
+--- a/econet_whnat.c
++++ b/econet_whnat.c
+@@ -7,6 +7,7 @@
+ #include <linux/if_arp.h>
+ #include <linux/if_bridge.h>
+ #include <linux/if_vlan.h>
++#include <linux/ipv6.h>
+ #include <linux/module.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/tcp.h>
+@@ -37,6 +38,27 @@
+ 	return en75_whnat_lookup(ppe, &key, dir);
+ }
+ 
++static bool en75_whnat_tuple6(struct en75_ppe *ppe, const struct ipv6hdr *ip6h,
++			      enum en75_whnat_dir dir)
++{
++	struct en75_foe_entry key = {};
++	const u8 *ports = (const u8 *)(ip6h + 1);
++	int i;
++
++	key.ib1 = FIELD_PREP(EN75_FOE_IB1_PKT_TYPE, EN75_FOE_PKT_IPV6_5T_ROUTE);
++	if (ip6h->nexthdr == IPPROTO_UDP)
++		key.ib1 |= EN75_FOE_IB1_UDP;
++	else if (ip6h->nexthdr != IPPROTO_TCP)
++		return false;
++	for (i = 0; i < 4; i++) {
++		key.ipv6.sip[i] = ntohl(ip6h->saddr.s6_addr32[i]);
++		key.ipv6.dip[i] = ntohl(ip6h->daddr.s6_addr32[i]);
++	}
++	key.ipv6.sport = get_unaligned_be16(ports);
++	key.ipv6.dport = get_unaligned_be16(ports + 2);
++	return en75_whnat_lookup(ppe, &key, dir);
++}
++
+ /* Used only on a cooled unbound slot. RX is still linear and may carry
+  * an inline MT7530 tag, WAN VLAN and/or PPPoE. Never bind from this
+  * software parse: check_skb still verifies the hardware tuple.
+@@ -46,6 +68,7 @@
+ 	unsigned int len = skb_headlen(skb);
+ 	unsigned int off = ETH_HLEN;
+ 	const struct iphdr *iph;
++	bool is_v6 = false;
+ 	u16 proto;
+ 
+ 	if (len < off)
+@@ -64,12 +87,30 @@
+ 		proto = get_unaligned_be16(skb->data + off - 2);
+ 	}
+ 	if (proto == ETH_P_PPP_SES) {
++		u16 ppp;
++
+ 		off += 8;
+-		if (len < off || get_unaligned_be16(skb->data + off - 2) != 0x0021)
++		if (len < off)
++			return false;
++		ppp = get_unaligned_be16(skb->data + off - 2);
++		if (ppp == 0x0057 && en75_whnat_ipv6_enabled())
++			is_v6 = true;
++		else if (ppp != 0x0021)
+ 			return false;
++	} else if (proto == ETH_P_IPV6 && en75_whnat_ipv6_enabled()) {
++		is_v6 = true;
+ 	} else if (proto != ETH_P_IP) {
+ 		return false;
+ 	}
++	if (is_v6) {
++		const struct ipv6hdr *ip6h;
++
++		if (len < off + sizeof(*ip6h) + 4)
++			return false;
++		ip6h = (const struct ipv6hdr *)(skb->data + off);
++		return ip6h->version == 6 &&
++		       en75_whnat_tuple6(ppe, ip6h, EN75_WIFI_DOWN);
++	}
+ 	if (len < off + sizeof(*iph) + 4)
+ 		return false;
+ 	iph = (const struct iphdr *)(skb->data + off);
+@@ -219,7 +260,7 @@
+ 	struct net_device *dev;
+ 	u8 *data;
+ 	u32 tag;
+-	u16 proto, vid;
++	u16 proto, vid, inner;
+ 	int idx;
+ 
+ 	if (unlikely((!down && (qdma || sport || !wifi->upstream)) ||
+@@ -242,10 +283,19 @@
+ 
+ 	rcu_read_lock();
+ 	dev = rcu_dereference(wv->vif);
+-	if (unlikely(!dev || !netif_running(dev) || vid != READ_ONCE(wv->vid) ||
+-		     skb_headlen(skb) < VLAN_ETH_HLEN + sizeof(struct iphdr) ||
+-		     get_unaligned_be16(data + 16) != ETH_P_IP ||
+-		     (down && !en75_whnat_match_down(ppe, slot, data, vid))))
++	inner = get_unaligned_be16(data + 16);
++	if (unlikely(!dev || !netif_running(dev) || vid != READ_ONCE(wv->vid)))
++		goto drop;
++	if (likely(inner == ETH_P_IP)) {
++		if (unlikely(skb_headlen(skb) < VLAN_ETH_HLEN + sizeof(struct iphdr)))
++			goto drop;
++	} else if (down && inner == ETH_P_IPV6 && en75_whnat_ipv6_enabled()) {
++		if (unlikely(skb_headlen(skb) < VLAN_ETH_HLEN + sizeof(struct ipv6hdr)))
++			goto drop;
++	} else {
++		goto drop;
++	}
++	if (unlikely(down && !en75_whnat_match_down(ppe, slot, data, vid)))
+ 		goto drop;
+ 
+ 	en75_whnat_strip_vlan(skb);
+@@ -255,7 +305,7 @@
+ 
+ 		skb_reset_mac_header(skb);
+ 		skb_set_network_header(skb, ETH_HLEN);
+-		skb->protocol = htons(ETH_P_IP);
++		skb->protocol = htons(inner);
+ 		/* The same RCU section covers lookup and the handoff to
+ 		 * the AP. Recheck the slot if teardown started meanwhile.
+ 		 */

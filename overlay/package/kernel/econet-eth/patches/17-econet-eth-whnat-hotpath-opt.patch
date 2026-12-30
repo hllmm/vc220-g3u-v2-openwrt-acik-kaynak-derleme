@@ -1,0 +1,808 @@
+Subject: [PATCH] net: econet: optimize WHNAT and QDMA MIPS32r2 hot paths
+
+Eliminate high-overhead operations identified in MIPS 34Kc disassembly of the
+QDMA RX/TX and WHNAT packet paths without altering packet semantics or ABI:
+
+1. Replace hardware divu (% ndesc / % size) ring index modulo in QDMA RX
+   consume, RX refill, RX kick and TX completion with branch-wrap helpers,
+   and skip empty/zero-fill RX refill dma_wmb() + uncached rx_cpui MMIO.
+2. Replace jhash_1word() with hash_32() for hardware PPE L4 skb hash.
+3. Convert sw_buckets to RCU (hlist_*_rcu) with active up/down flow counts
+   so en75_whnat_lookup() and debugfs entries_show are completely lockless.
+4. Pack en75_flow_entry hot WHNAT fields (dir, vid, dmac) into cache line 0
+   (<= 32B) and inline en75_whnat_match_down() into econet_ppe.h.
+5. Replace per-packet atomic_t LL/SC updates with NAPI-local accumulators
+   committed once per poll into per-CPU u64_stats (also fixing 32-bit wrap).
+6. Streamline en75_whnat_rx(): zero-cost rcu_read_lock() in NAPI softirq,
+   single 32-bit VLAN tag read, inline 12B MAC shift + __skb_pull(), and
+   direct branch hints for the WHNAT download fast path.
+
+--- a/econet_ppe.h
++++ b/econet_ppe.h
+@@ -15,10 +15,12 @@
+ #include <linux/etherdevice.h>
+ #include <linux/netdevice.h>
+ #include <linux/netfilter.h>
++#include <linux/percpu.h>
+ #include <linux/rcupdate.h>
+ #include <linux/rhashtable.h>
+ #include <linux/skbuff.h>
+ #include <linux/types.h>
++#include <linux/u64_stats_sync.h>
+ #include <net/pkt_cls.h>
+ 
+ #include "qdma_desc.h"
+@@ -250,7 +252,6 @@
+ };
+ 
+ struct en75_qdma;
+-struct en75_flow_entry;
+ 
+ /* Up to two explicitly selected untagged APs (5 GHz + 2.4 GHz).
+  * Bit 0 of the session VID identifies the slot (0 or 1) in O(1).
+@@ -264,6 +265,42 @@
+ 	EN75_WIFI_DOWN,
+ };
+ 
++/* Pack RCU lookup and WHNAT download validation fields into cache line 0
++ * (32B on MIPS 34Kc) so en75_whnat_match_down() touches a single cache line.
++ */
++struct en75_flow_entry {
++	struct hlist_node bucket_node;
++	u8 dir;
++	u8 whnat_slot;
++	u16 whnat_vid;
++	u8 whnat_dmac[ETH_ALEN];
++	u16 sw_bucket;
++	u16 hw_hash; /* 0xffff = henuz donanima baglanmadi */
++	unsigned long cookie;
++	struct rhash_head node;
++	struct en75_foe_entry data;
++	unsigned long lastused;
++	struct rcu_head rcu;
++};
++static_assert(offsetof(struct en75_flow_entry, whnat_dmac) + ETH_ALEN <= 32);
++
++struct en75_whnat_pcpu {
++	struct u64_stats_sync syncp;
++	u64_stats_t handed;
++	u64_stats_t completed;
++	u64_stats_t returned;
++	u64_stats_t downstream;
++	u64_stats_t fallback;
++	u64_stats_t dropped;
++};
++
++/* Local NAPI poll accumulator: avoids per-packet atomics and sync barriers. */
++struct en75_whnat_poll_stats {
++	u32 down;
++	u32 ret;
++	u32 drop;
++};
++
+ struct en75_whnat_vif {
+ 	struct net_device __rcu *vif;
+ 	struct nf_hook_ops hook;
+@@ -274,18 +311,15 @@
+ 
+ struct en75_whnat {
+ 	struct en75_whnat_vif vifs[EN75_WHNAT_MAX_VIFS];
++	struct en75_whnat_pcpu __percpu *pcpu;
+ 	struct en75_qdma *lan;
+ 	struct notifier_block nb;
++	u32 down_flows;
++	u32 up_flows;
+ 	bool registered;
+ 	bool upstream;
+-	atomic_t handed;
+-	atomic_t completed;
+-	atomic_t returned;
+-	atomic_t downstream;
+ 	atomic_t batches;
+ 	atomic_t batched;
+-	atomic_t fallback;
+-	atomic_t dropped;
+ 	atomic_t lock_contended;
+ };
+ 
+@@ -327,12 +361,72 @@
+ void en75_whnat_flush(struct en75_ppe *ppe);
+ void en75_whnat_flush_slot(struct en75_ppe *ppe, int slot);
+ bool en75_whnat_rx(struct en75_ppe *ppe, struct sk_buff *skb, u16 slot,
+-		   u8 reason, u8 sport, int qdma);
++		   u8 reason, u8 sport, int qdma,
++		   struct en75_whnat_poll_stats *st);
+ bool en75_whnat_download(struct en75_ppe *ppe, const struct sk_buff *skb);
+ bool en75_whnat_lookup(struct en75_ppe *ppe, const struct en75_foe_entry *key,
+ 		       enum en75_whnat_dir dir);
+-bool en75_whnat_match_down(struct en75_ppe *ppe, u16 slot, const u8 *dest, u16 vid);
+ bool en75_whnat_qdma_ready(struct en75_qdma *qdma);
++
++static inline bool en75_whnat_match_down(struct en75_ppe *ppe, u16 slot,
++					 const u8 *dest, u16 vid)
++{
++	struct en75_flow_entry *entry;
++	bool ok;
++
++	if (unlikely(slot >= EN75_PPE_ENTRIES))
++		return false;
++
++	rcu_read_lock();
++	entry = rcu_dereference(ppe->owner[slot]);
++	ok = likely(entry) && entry->dir == EN75_WIFI_DOWN &&
++	     entry->whnat_vid == vid &&
++	     ether_addr_equal(dest, entry->whnat_dmac);
++	rcu_read_unlock();
++	return ok;
++}
++
++static inline void en75_whnat_stats_commit(struct en75_ppe *ppe,
++					   const struct en75_whnat_poll_stats *st)
++{
++	struct en75_whnat_pcpu *p = this_cpu_ptr(ppe->wifi.pcpu);
++
++	u64_stats_update_begin(&p->syncp);
++	if (st->down)
++		u64_stats_add(&p->downstream, st->down);
++	if (st->ret)
++		u64_stats_add(&p->returned, st->ret);
++	if (st->drop)
++		u64_stats_add(&p->dropped, st->drop);
++	u64_stats_update_end(&p->syncp);
++}
++
++static inline void en75_whnat_add_completed(struct en75_ppe *ppe, u32 n)
++{
++	struct en75_whnat_pcpu *p = this_cpu_ptr(ppe->wifi.pcpu);
++
++	u64_stats_update_begin(&p->syncp);
++	u64_stats_add(&p->completed, n);
++	u64_stats_update_end(&p->syncp);
++}
++
++static inline void en75_whnat_inc_handed(struct en75_whnat *wifi)
++{
++	struct en75_whnat_pcpu *p = this_cpu_ptr(wifi->pcpu);
++
++	u64_stats_update_begin(&p->syncp);
++	u64_stats_inc(&p->handed);
++	u64_stats_update_end(&p->syncp);
++}
++
++static inline void en75_whnat_inc_fallback(struct en75_whnat *wifi)
++{
++	struct en75_whnat_pcpu *p = this_cpu_ptr(wifi->pcpu);
++
++	u64_stats_update_begin(&p->syncp);
++	u64_stats_inc(&p->fallback);
++	u64_stats_update_end(&p->syncp);
++}
+ int en75_whnat_xmit(struct en75_qdma *qdma, struct sk_buff *skb);
+ int en75_ppe_setup_tc(struct en75_ppe *ppe, struct net_device *dev,
+ 		      enum tc_setup_type type, void *type_data);
+--- a/econet_ppe.c
++++ b/econet_ppe.c
+@@ -45,19 +45,6 @@
+ /* Eslesmeyen FOE yuvasini yeniden tarama araligi (~500 ms) */
+ #define EN75_PPE_CHECK_INTERVAL		max_t(int, 1, HZ / 2)
+ 
+-struct en75_flow_entry {
+-	struct rhash_head node;
+-	struct hlist_node bucket_node;
+-	struct rcu_head rcu;
+-	unsigned long cookie;
+-	struct en75_foe_entry data;
+-	enum en75_whnat_dir dir;
+-	u8 whnat_slot;
+-	u16 sw_bucket;
+-	u16 hw_hash; /* 0xffff = henuz donanima baglanmadi */
+-	unsigned long lastused;
+-};
+-
+ static const struct rhashtable_params en75_flow_ht_params = {
+ 	.head_offset = offsetof(struct en75_flow_entry, node),
+ 	.key_offset = offsetof(struct en75_flow_entry, cookie),
+@@ -294,8 +281,7 @@
+ 	 * tuples. A new rule still invalidates old stamps via flow_gen.
+ 	 */
+ 	if (!from_wifi && en75_ppe_check_cooled(ppe, ppe_entry, gen) &&
+-	    ((!rcu_access_pointer(ppe->wifi.vifs[0].vif) &&
+-	      !rcu_access_pointer(ppe->wifi.vifs[1].vif)) ||
++	    (!READ_ONCE(ppe->wifi.down_flows) ||
+ 	     !en75_whnat_download(ppe, skb))) {
+ 		ppe->stats.check_skip++;
+ 		return;
+@@ -362,30 +348,16 @@
+ 	struct en75_flow_entry *entry;
+ 	u16 bucket = en75_foe_sw_bucket(key);
+ 
+-	guard(spinlock_bh)(&ppe->lock);
+-	hlist_for_each_entry(entry, &ppe->sw_buckets[bucket], bucket_node)
++	rcu_read_lock();
++	hlist_for_each_entry_rcu(entry, &ppe->sw_buckets[bucket], bucket_node) {
+ 		if (entry->dir == dir &&
+-		    en75_foe_tuple_match(&entry->data, key))
++		    en75_foe_tuple_match(&entry->data, key)) {
++			rcu_read_unlock();
+ 			return true;
+-
+-	return false;
+-}
+-
+-bool en75_whnat_match_down(struct en75_ppe *ppe, u16 slot, const u8 *dest, u16 vid)
+-{
+-	struct en75_flow_entry *entry;
+-	bool ok;
+-
+-	if (slot >= EN75_PPE_ENTRIES)
+-		return false;
+-
+-	rcu_read_lock();
+-	entry = rcu_dereference(ppe->owner[slot]);
+-	ok = entry && entry->dir == EN75_WIFI_DOWN &&
+-	     entry->data.ipv4.l2.vlan1 == vid &&
+-	     ether_addr_equal(dest, entry->data.ipv4.l2.dmac);
++		}
++	}
+ 	rcu_read_unlock();
+-	return ok;
++	return false;
+ }
+ 
+ /* Mangle (NAT/MAC düzenleme) yardımcı fonksiyonları */
+@@ -809,6 +781,10 @@
+ 
+ 	entry->dir = dir;
+ 	entry->whnat_slot = whnat_slot;
++	if (dir == EN75_WIFI_DOWN) {
++		entry->whnat_vid = whnat_vid;
++		ether_addr_copy(entry->whnat_dmac, ctx.eth.h_dest);
++	}
+ 	entry->cookie = f->cookie;
+ 	entry->data = foe;
+ 	entry->sw_bucket = en75_foe_sw_bucket(&foe);
+@@ -823,8 +799,12 @@
+ 	}
+ 
+ 	spin_lock_bh(&ppe->lock);
+-	hlist_add_head(&entry->bucket_node, &ppe->sw_buckets[entry->sw_bucket]);
++	hlist_add_head_rcu(&entry->bucket_node, &ppe->sw_buckets[entry->sw_bucket]);
+ 	WRITE_ONCE(ppe->active_flows, ppe->active_flows + 1);
++	if (dir == EN75_WIFI_DOWN)
++		WRITE_ONCE(ppe->wifi.down_flows, ppe->wifi.down_flows + 1);
++	else if (dir == EN75_WIFI_UP)
++		WRITE_ONCE(ppe->wifi.up_flows, ppe->wifi.up_flows + 1);
+ 	WRITE_ONCE(ppe->flow_gen, ppe->flow_gen + 1);
+ 	ppe->stats.flow_add++;
+ 	spin_unlock_bh(&ppe->lock);
+@@ -842,9 +822,13 @@
+ 			       en75_flow_ht_params);
+ 
+ 	spin_lock_bh(&ppe->lock);
+-	hlist_del(&entry->bucket_node);
++	hlist_del_rcu(&entry->bucket_node);
+ 	if (ppe->active_flows)
+ 		WRITE_ONCE(ppe->active_flows, ppe->active_flows - 1);
++	if (entry->dir == EN75_WIFI_DOWN && ppe->wifi.down_flows)
++		WRITE_ONCE(ppe->wifi.down_flows, ppe->wifi.down_flows - 1);
++	else if (entry->dir == EN75_WIFI_UP && ppe->wifi.up_flows)
++		WRITE_ONCE(ppe->wifi.up_flows, ppe->wifi.up_flows - 1);
+ 	cleared = en75_ppe_clear_hw_locked(ppe, entry, flush);
+ 	ppe->stats.flow_del++;
+ 	spin_unlock_bh(&ppe->lock);
+@@ -1083,22 +1067,49 @@
+ {
+ 	struct en75_ppe *ppe = m->private;
+ 	struct en75_whnat *wifi = &ppe->wifi;
++	u64 handed = 0, completed = 0, returned = 0;
++	u64 downstream = 0, fallback = 0, dropped = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		const struct en75_whnat_pcpu *p = per_cpu_ptr(wifi->pcpu, cpu);
++		u64 h, c, r, d, f, dr;
++		unsigned int start;
++
++		do {
++			start = u64_stats_fetch_begin(&p->syncp);
++			h = u64_stats_read(&p->handed);
++			c = u64_stats_read(&p->completed);
++			r = u64_stats_read(&p->returned);
++			d = u64_stats_read(&p->downstream);
++			f = u64_stats_read(&p->fallback);
++			dr = u64_stats_read(&p->dropped);
++		} while (u64_stats_fetch_retry(&p->syncp, start));
++
++		handed += h;
++		completed += c;
++		returned += r;
++		downstream += d;
++		fallback += f;
++		dropped += dr;
++	}
+ 
+ 	seq_printf(m, "whnat_enabled  : %d\n",
+ 		   !!rcu_access_pointer(wifi->vifs[0].vif) +
+ 		   !!rcu_access_pointer(wifi->vifs[1].vif));
+ 	seq_printf(m, "whnat_qdma     : %d\n", wifi->upstream);
+-	seq_printf(m, "whnat_handed   : %d\n", atomic_read(&wifi->handed));
+-	seq_printf(m, "whnat_completed: %d\n", atomic_read(&wifi->completed));
+-	seq_printf(m, "whnat_returned : %d\n", atomic_read(&wifi->returned));
+-	seq_printf(m, "whnat_down     : %d\n", atomic_read(&wifi->downstream));
++	seq_printf(m, "whnat_handed   : %llu\n", handed);
++	seq_printf(m, "whnat_completed: %llu\n", completed);
++	seq_printf(m, "whnat_returned : %llu\n", returned);
++	seq_printf(m, "whnat_down     : %llu\n", downstream);
+ 	seq_printf(m, "whnat_direct   : 1\n");
+ 	seq_printf(m, "whnat_batches  : %d\n", atomic_read(&wifi->batches));
+ 	seq_printf(m, "whnat_batched  : %d\n", atomic_read(&wifi->batched));
+-	seq_printf(m, "whnat_fallback : %d\n", atomic_read(&wifi->fallback));
+-	seq_printf(m, "whnat_dropped  : %d\n", atomic_read(&wifi->dropped));
++	seq_printf(m, "whnat_fallback : %llu\n", fallback);
++	seq_printf(m, "whnat_dropped  : %llu\n", dropped);
+ 	seq_printf(m, "whnat_lock_contended: %d\n", atomic_read(&wifi->lock_contended));
+ 	seq_printf(m, "whnat_rcu      : 1\n");
++	seq_printf(m, "whnat_fastpath : 1\n");
+ 	seq_printf(m, "enabled        : %d\n", ppe->enabled);
+ 	seq_printf(m, "wan_dp         : %u\n", ppe_wan_dp);
+ 	seq_printf(m, "foe_entries    : %u\n", EN75_PPE_ENTRIES);
+@@ -1146,14 +1157,13 @@
+ 			if (state == EN75_FOE_STATE_BIND) {
+ 				struct en75_flow_entry *own;
+ 
+-				spin_lock_bh(&ppe->lock);
+-				own = rcu_dereference_protected(ppe->owner[i],
+-								lockdep_is_held(&ppe->lock));
++				rcu_read_lock();
++				own = rcu_dereference(ppe->owner[i]);
+ 				if (own && own->dir == EN75_WIFI_UP)
+ 					path = " whnat=up";
+-				if (own && own->dir == EN75_WIFI_DOWN)
++				else if (own && own->dir == EN75_WIFI_DOWN)
+ 					path = " whnat=down";
+-				spin_unlock_bh(&ppe->lock);
++				rcu_read_unlock();
+ 			}
+ 			seq_printf(m, "[%04x] %s IPv4-%s %pI4:%u->%pI4:%u => %pI4:%u->%pI4:%u dp=%lu vid=%u pppoe=%u ts=%lu%s\n",
+ 				   i, state_str[state],
+@@ -1295,6 +1305,15 @@
+ 	}
+ 	memset(ppe->foe_table, 0, table_size);
+ 
++	ppe->wifi.pcpu = alloc_percpu(struct en75_whnat_pcpu);
++	if (!ppe->wifi.pcpu) {
++		dma_free_coherent(dev, table_size, ppe->foe_table, ppe->foe_phys);
++		rhashtable_destroy(&ppe->flow_table);
++		return ERR_PTR(-ENOMEM);
++	}
++	for_each_possible_cpu(i)
++		u64_stats_init(&per_cpu_ptr(ppe->wifi.pcpu, i)->syncp);
++
+ 	en75_ppe_hw_start(ppe);
+ 	ppe->enabled = true;
+ 
+@@ -1337,4 +1356,5 @@
+ 
+ 	rhashtable_free_and_destroy(&ppe->flow_table, en75_flow_free_cb, NULL);
+ 	rcu_barrier();
++	free_percpu(ppe->wifi.pcpu);
+ }
+--- a/econet_qdma.c
++++ b/econet_qdma.c
+@@ -8,7 +8,7 @@
+ #include <net/dsa.h>
+ #include <linux/platform_device.h>
+ #include <linux/of_reserved_mem.h>
+-#include <linux/jhash.h>
++#include <linux/hash.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/prefetch.h>
+@@ -203,12 +203,34 @@
+ module_param_cb(rx_defer_ns, &en75_rx_defer_ns_ops, &rx_defer_ns, 0644);
+ MODULE_PARM_DESC(rx_defer_ns, "QDMA RX NAPI erteleme suresi ns (0..2000000, varsayilan 0)");
+ 
++/* Avoid 35-cycle MIPS hardware divu for ring index wrap-around. */
++static inline u32 en75_ring_next(u32 idx, u32 ndesc)
++{
++	idx++;
++	return unlikely(idx == ndesc) ? 0 : idx;
++}
++
++static inline u32 en75_ring_prev(u32 idx, u32 ndesc)
++{
++	return unlikely(!idx) ? ndesc - 1 : idx - 1;
++}
++
+ static bool en75_fill_rx_queue(struct en75_q_rx *q, u32 end_i)
+ {
+ 	u32 ndesc = q->ndesc;
+-	u32 cpu_i = (q->cpu_i + 1) % ndesc;
++	u32 cpu_i = en75_ring_next(q->cpu_i, ndesc);
++	u16 dma_len;
++	struct desc_info info;
++	u32 last;
++	u32 filled = 0;
+ 
+-	for (; cpu_i != end_i; cpu_i = (cpu_i + 1) % ndesc) {
++	if (cpu_i == end_i)
++		return true;
++
++	dma_len = SKB_WITH_OVERHEAD(q->buf_size) - q->headroom - EN75_RX_ALIGN;
++	info.word = FIELD_PREP(DESC_INFO_PKT_LEN_MASK, dma_len);
++
++	for (; cpu_i != end_i; cpu_i = en75_ring_next(cpu_i, ndesc)) {
+ 		struct en75_q_rx_ent *e = &q->entry[cpu_i];
+ 		struct desc *pdesc = &q->desc[cpu_i];
+ 		struct page *page;
+@@ -218,7 +240,7 @@
+ 		page = page_pool_dev_alloc_frag(q->page_pool, &offset,
+ 						q->buf_size);
+ 
+-		if (!page) {
++		if (unlikely(!page)) {
+ 			dev_warn_ratelimited(q->qdma->dev,
+ 					     "QDMA RX refill deferred at %u (end %u)\n",
+ 					     cpu_i, end_i);
+@@ -228,27 +250,28 @@
+ 		WARN_ON_ONCE(e->dma_addr);
+ 		e->buf = page_address(page) + offset;
+ 		e->dma_addr = page_pool_get_dma_addr(page) + offset + q->headroom;
+-		e->dma_len = SKB_WITH_OVERHEAD(q->buf_size) -
+-			     q->headroom - EN75_RX_ALIGN;
++		e->dma_len = dma_len;
+ 
+-		WRITE_ONCE(pdesc->info, ((struct desc_info) {
+-			.word = FIELD_PREP(DESC_INFO_PKT_LEN_MASK, e->dma_len)
+-		}));
++		WRITE_ONCE(pdesc->info, info);
+ 		WRITE_ONCE(pdesc->pkt_addr, e->dma_addr);
+ 		for (i = 0; i < ARRAY_SIZE(pdesc->msg.raw); i++)
+ 			WRITE_ONCE(pdesc->msg.raw[i], 0);
++		filled++;
+ 	}
+ 
+-	cpu_i = (cpu_i + ndesc - 1) % ndesc;
++	if (unlikely(!filled))
++		return false;
+ 
+-	WRITE_ONCE(q->cpu_i, cpu_i);
++	last = en75_ring_prev(cpu_i, ndesc);
++	WRITE_ONCE(q->cpu_i, last);
+ 	dma_wmb();
+-	en75_wreg(cpu_i, &q->qchain_regs->rx_cpui);
+-	return (cpu_i + 1) % ndesc == end_i;
++	en75_wreg(last, &q->qchain_regs->rx_cpui);
++	return cpu_i == end_i;
+ }
+ 
+ static void en75_qdma_rx_process_one(struct en75_q_rx *q, u32 cpu_i,
+-				     enum dma_data_direction dir)
++				     enum dma_data_direction dir,
++				     struct en75_whnat_poll_stats *wst)
+ {
+ 	struct en75_q_rx_ent *e = &q->entry[cpu_i];
+ 	struct desc_info info = READ_ONCE(q->desc[cpu_i].info);
+@@ -285,19 +308,20 @@
+ 	skb_mark_for_recycle(skb);
+ 	skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 
++	sport = get_erx_sport(&erx);
+ 	if (likely(q->qdma->eth->ppe)) {
+ 		u16 ppe_entry = get_erx_ppe_entry(&erx);
+ 		u8 crsn = get_erx_crsn(&erx);
+ 
+ 		if (likely(ppe_entry < EN75_PPE_ENTRIES))
+-			skb_set_hash(skb, jhash_1word(ppe_entry, 0) | 1U,
++			skb_set_hash(skb, hash_32(ppe_entry + 1U, 32) | 1U,
+ 				     PKT_HASH_TYPE_L4);
+ 
+ 		/* Demultiplex before DSA or eth_type_trans sees the private tag. */
+-		if (unlikely(crsn == EN75_PPE_CRSN_HIT_BIND_FORCE_CPU ||
+-			     !get_erx_sport(&erx)) &&
++		if ((crsn == EN75_PPE_CRSN_HIT_BIND_FORCE_CPU ||
++		     unlikely(!sport)) &&
+ 		    en75_whnat_rx(q->qdma->eth->ppe, skb, ppe_entry, crsn,
+-				  get_erx_sport(&erx), q->qdma->id))
++				  sport, q->qdma->id, wst))
+ 			return;
+ 
+ 		if (unlikely(crsn == EN75_PPE_CRSN_HIT_UNBIND_RATE_REACH))
+@@ -305,7 +329,6 @@
+ 					   ppe_entry, false);
+ 	}
+ 
+-	sport = get_erx_sport(&erx);
+ 	if (unlikely(en75_rx_before_recv(q->qdma->eth, skb, sport,
+ 					 get_erx_sp_tag(&erx))))
+ 		dev_kfree_skb(skb);
+@@ -319,11 +342,12 @@
+ 	page_pool_put_full_page(q->page_pool, page, false);
+ }
+ 
+-static int en75_qdma_rx_process(struct en75_q_rx *q, int budget)
++static int en75_qdma_rx_process(struct en75_q_rx *q, int budget,
++				struct en75_whnat_poll_stats *wst)
+ {
+ 	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
+ 	u32 hardware_i = en75_rreg(&q->qchain_regs->rx_hwi);
+-	int ndesc = q->ndesc;
++	u32 ndesc = q->ndesc;
+ 	u32 cpu_i;
+ 	int done;
+ 
+@@ -334,8 +358,8 @@
+ 	cpu_i = q->next_rx;
+ 
+ 	for (done = 0; done < budget && cpu_i != hardware_i; done++) {
+-		en75_qdma_rx_process_one(q, cpu_i, dir);
+-		cpu_i = (cpu_i + 1) % ndesc;
++		en75_qdma_rx_process_one(q, cpu_i, dir, wst);
++		cpu_i = en75_ring_next(cpu_i, ndesc);
+ 	}
+ 
+ 	q->next_rx = cpu_i;
+@@ -460,6 +484,7 @@
+ {
+ 	struct en75_q_rx *q = container_of(napi, struct en75_q_rx, napi);
+ 	struct en75_qdma *qdma = q->qdma;
++	struct en75_whnat_poll_stats wst = {};
+ 	int cur, done = 0;
+ 	u32 next;
+ 
+@@ -467,10 +492,13 @@
+ 		return 0;
+ 
+ 	do {
+-		cur = en75_qdma_rx_process(q, budget - done);
++		cur = en75_qdma_rx_process(q, budget - done, &wst);
+ 		done += cur;
+ 	} while (cur && done < budget);
+ 
++	if (wst.down | wst.drop | wst.ret)
++		en75_whnat_stats_commit(qdma->eth->ppe, &wst);
++
+ 	next = q->next_rx;
+ 	if (done < budget && napi_complete_done(napi, done)) {
+ 		union en75_irq_purpose purpose;
+@@ -572,7 +600,7 @@
+ {
+ 	struct en75_q_rx *q = container_of(t, struct en75_q_rx, kick);
+ 	struct en75_qdma *qdma = q->qdma;
+-	u32 next = (READ_ONCE(q->cpu_i) + 1) % q->ndesc;
++	u32 next = en75_ring_next(READ_ONCE(q->cpu_i), q->ndesc);
+ 
+ 	if (!READ_ONCE(qdma->users) || READ_ONCE(qdma->destroying))
+ 		return HRTIMER_NORESTART;
+@@ -631,7 +659,7 @@
+ 	struct en75_tx_doneq *done_q;
+ 	struct en75_qdma *qdma;
+ 	int id, irq_queued;
+-	u32 done = 0, head;
++	u32 done = 0, head, whnat_completed = 0;
+ 
+ 	done_q = container_of(napi, struct en75_tx_doneq, napi);
+ 	qdma = done_q->qdma;
+@@ -639,7 +667,8 @@
+ 
+ 	state = en75_rreg(&done_q->regs->state);
+ 	head = get_qregs_doneq_state_head_index(&state);
+-	head = head % done_q->size;
++	if (unlikely(head >= done_q->size))
++		head %= done_q->size;
+ 	irq_queued = get_qregs_doneq_state_length(&state);
+ 
+ 	while (irq_queued > 0 && (!budget || done < budget)) {
+@@ -653,7 +682,7 @@
+ 			break;
+ 
+ 		done_q->q[head] = 0xffffffffU; /* mark as done */
+-		head = (head + 1) % done_q->size;
++		head = en75_ring_next(head, done_q->size);
+ 		irq_queued--;
+ 		done++;
+ 
+@@ -699,7 +728,7 @@
+ 
+ 		/* WHNAT descriptors have no netdev queue or BQL charge. */
+ 		if (!skb->dev) {
+-			atomic_inc(&qdma->eth->ppe->wifi.completed);
++			whnat_completed++;
+ 			dev_kfree_skb_any(skb);
+ 			continue;
+ 		}
+@@ -711,6 +740,8 @@
+ 	if (done) {
+ 		int i, len = done >> 7;
+ 
++		if (whnat_completed && qdma->eth->ppe)
++			en75_whnat_add_completed(qdma->eth->ppe, whnat_completed);
+ 		for (i = 0; i < ARRAY_SIZE(bql); i++) {
+ 			struct en75_q_tx *q = &qdma->q_tx[i];
+ 
+--- a/econet_whnat.c
++++ b/econet_whnat.c
+@@ -131,6 +131,38 @@
+ 	return en75_whnat_tuple(ppe, iph, EN75_WIFI_UP);
+ }
+ 
++/* Inline 12-byte MAC shift for 4-byte private tag insert/strip without
++ * out-of-line memmove() or skb_pull() calls on the MIPS hot path.
++ */
++static inline void en75_whnat_strip_vlan(struct sk_buff *skb)
++{
++	u8 *p = skb->data;
++	u32 w2 = get_unaligned((const u32 *)(p + 8));
++	u32 w1 = get_unaligned((const u32 *)(p + 4));
++	u32 w0 = get_unaligned((const u32 *)p);
++
++	put_unaligned(w2, (u32 *)(p + 12));
++	put_unaligned(w1, (u32 *)(p + 8));
++	put_unaligned(w0, (u32 *)(p + 4));
++	__skb_pull(skb, VLAN_HLEN);
++}
++
++static inline void en75_whnat_push_vlan(struct sk_buff *skb, u16 vid)
++{
++	u8 *p;
++	u32 w0, w1, w2;
++
++	skb_push(skb, VLAN_ETH_HLEN);
++	p = skb->data;
++	w0 = get_unaligned((const u32 *)(p + 4));
++	w1 = get_unaligned((const u32 *)(p + 8));
++	w2 = get_unaligned((const u32 *)(p + 12));
++	put_unaligned(w0, (u32 *)p);
++	put_unaligned(w1, (u32 *)(p + 4));
++	put_unaligned(w2, (u32 *)(p + 8));
++	put_unaligned_be32(((u32)ETH_P_8021Q << 16) | vid, p + 12);
++}
++
+ static unsigned int en75_whnat_ingress(void *priv, struct sk_buff *skb,
+ 				       const struct nf_hook_state *state)
+ {
+@@ -140,6 +172,8 @@
+ 	struct net_device *dev = skb->dev;
+ 	int i, ret;
+ 
++	if (!READ_ONCE(wifi->up_flows))
++		return NF_ACCEPT;
+ 	for (i = 0; i < EN75_WHNAT_MAX_VIFS; i++) {
+ 		if (dev == rcu_dereference(wifi->vifs[i].vif)) {
+ 			wv = &wifi->vifs[i];
+@@ -155,65 +189,68 @@
+ 	/* Rebuild the Ethernet header with our internal tag. The original
+ 	 * ethertype stays in place. Undo the move on *every* enqueue failure.
+ 	 */
+-	skb_push(skb, VLAN_ETH_HLEN);
+-	memmove(skb->data, skb->data + VLAN_HLEN, 2 * ETH_ALEN);
+-	put_unaligned_be16(ETH_P_8021Q, skb->data + 12);
+-	put_unaligned_be16(READ_ONCE(wv->vid), skb->data + 14);
++	en75_whnat_push_vlan(skb, READ_ONCE(wv->vid));
+ 	skb->dev = NULL;
+ 	ret = en75_whnat_xmit(wifi->lan, skb);
+ 	if (!ret || ret == EBUSY) {
+-		atomic_inc(&wifi->handed);
++		en75_whnat_inc_handed(wifi);
+ 		return NF_STOLEN;
+ 	}
+ 
+ 	skb->dev = dev;
+-	memmove(skb->data + VLAN_HLEN, skb->data, 2 * ETH_ALEN);
+-	skb_pull(skb, VLAN_ETH_HLEN);
++	en75_whnat_strip_vlan(skb);
++	__skb_pull(skb, ETH_HLEN);
+ fallback:
+-	atomic_inc(&wifi->fallback);
++	en75_whnat_inc_fallback(wifi);
+ 	return NF_ACCEPT;
+ }
+ 
+-/* Called before the port's DSA decoder. Only QDMA0/CPU can originate a
+- * miss return. Bit 0 of the internal VID selects the target AP slot in O(1).
++/* Called in QDMA RX NAPI softirq before the port's DSA decoder. Only QDMA0/CPU
++ * can originate a miss return. Bit 0 of the internal VID selects the target AP
++ * slot in O(1). Caller holds BH disabled; synchronize_net() waits for RCU.
+  */
+ bool en75_whnat_rx(struct en75_ppe *ppe, struct sk_buff *skb, u16 slot,
+-		   u8 reason, u8 sport, int qdma)
++		   u8 reason, u8 sport, int qdma,
++		   struct en75_whnat_poll_stats *st)
+ {
+ 	struct en75_whnat *wifi = &ppe->wifi;
+ 	bool down = reason == EN75_PPE_CRSN_HIT_BIND_FORCE_CPU;
+ 	struct en75_whnat_vif *wv;
+ 	struct net_device *dev;
++	u8 *data;
++	u32 tag;
+ 	u16 proto, vid;
+ 	int idx;
+ 
+-	if ((!down && (qdma || sport || !wifi->upstream)) ||
+-	    skb_headlen(skb) < VLAN_ETH_HLEN)
++	if (unlikely((!down && (qdma || sport || !wifi->upstream)) ||
++		     skb_headlen(skb) < VLAN_ETH_HLEN))
+ 		return false;
+-	proto = get_unaligned_be16(skb->data + 12);
+-	if (proto != ETH_P_8021Q && !(down && proto == EN75_WHNAT_ETYPE))
++	data = skb->data;
++	tag = get_unaligned_be32(data + 12);
++	proto = tag >> 16;
++	if (unlikely(proto != EN75_WHNAT_ETYPE && proto != ETH_P_8021Q) ||
++	    unlikely(!down && proto == EN75_WHNAT_ETYPE))
+ 		return false;
+-	vid = get_unaligned_be16(skb->data + 14) & VLAN_VID_MASK;
+-	if ((vid & 0xf00) != EN75_WHNAT_VID_BASE)
++	vid = tag & VLAN_VID_MASK;
++	if (unlikely((vid & 0xf00) != EN75_WHNAT_VID_BASE))
+ 		return false;
+ 
+ 	idx = vid & (EN75_WHNAT_MAX_VIFS - 1);
+ 	wv = &wifi->vifs[idx];
+-	if (!READ_ONCE(wv->vid))
++	if (unlikely(!READ_ONCE(wv->vid)))
+ 		return false;
+ 
+-	rcu_read_lock_bh();
+-	dev = rcu_dereference_bh(wv->vif);
+-	if (!dev || !netif_running(dev) || vid != READ_ONCE(wv->vid) ||
+-	    skb_headlen(skb) < VLAN_ETH_HLEN + sizeof(struct iphdr) ||
+-	    get_unaligned_be16(skb->data + 16) != ETH_P_IP ||
+-	    (down && !en75_whnat_match_down(ppe, slot, skb->data, vid)))
++	rcu_read_lock();
++	dev = rcu_dereference(wv->vif);
++	if (unlikely(!dev || !netif_running(dev) || vid != READ_ONCE(wv->vid) ||
++		     skb_headlen(skb) < VLAN_ETH_HLEN + sizeof(struct iphdr) ||
++		     get_unaligned_be16(data + 16) != ETH_P_IP ||
++		     (down && !en75_whnat_match_down(ppe, slot, data, vid))))
+ 		goto drop;
+ 
+-	memmove(skb->data + VLAN_HLEN, skb->data, 2 * ETH_ALEN);
+-	skb_pull(skb, VLAN_HLEN);
++	en75_whnat_strip_vlan(skb);
+ 	skb->dev = dev;
+-	if (down) {
++	if (likely(down)) {
+ 		int rc;
+ 
+ 		skb_reset_mac_header(skb);
+@@ -222,16 +259,16 @@
+ 		/* The same RCU section covers lookup and the handoff to
+ 		 * the AP. Recheck the slot if teardown started meanwhile.
+ 		 */
+-		if (unlikely(dev != rcu_dereference_bh(wv->vif) ||
++		if (unlikely(dev != rcu_dereference(wv->vif) ||
+ 			     vid != READ_ONCE(wv->vid) || !netif_running(dev)))
+ 			goto drop;
+ 
+ 		/* dev_queue_xmit consumes skb. Evaluate its result once. */
+ 		rc = dev_queue_xmit(skb);
+-		if (net_xmit_eval(rc))
+-			atomic_inc(&wifi->dropped);
++		if (unlikely(net_xmit_eval(rc)))
++			st->drop++;
+ 		else
+-			atomic_inc(&wifi->downstream);
++			st->down++;
+ 	} else {
+ 		if (reason == EN75_PPE_CRSN_HIT_UNBIND_RATE_REACH ||
+ 		    reason == EN75_PPE_CRSN_HIT_UNBIND)
+@@ -243,14 +280,14 @@
+ 		skb->ip_summed = CHECKSUM_NONE;
+ 		skb->protocol = eth_type_trans(skb, dev);
+ 		skb_set_redirected(skb, true);
+-		atomic_inc(&wifi->returned);
++		st->ret++;
+ 		netif_receive_skb(skb);
+ 	}
+-	rcu_read_unlock_bh();
++	rcu_read_unlock();
+ 	return true;
+ drop:
+-	rcu_read_unlock_bh();
+-	atomic_inc(&wifi->dropped);
++	rcu_read_unlock();
++	st->drop++;
+ 	dev_kfree_skb_any(skb);
+ 	return true;
+ }
