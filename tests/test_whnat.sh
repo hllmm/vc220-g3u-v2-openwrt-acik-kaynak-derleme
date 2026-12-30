@@ -54,6 +54,7 @@ for pname in (
     '09-econet-eth-whnat.patch',
     '13-econet-eth-rc6-dual-band-whnat.patch',
     '14-econet-eth-recheck-bridge-on-whnat-attach.patch',
+    '16-econet-eth-whnat-direct-tx.patch',
 ):
     sub = extract_whnat_patch(root / 'overlay/package/kernel/econet-eth/patches' / pname)
     if sub.strip():
@@ -104,32 +105,6 @@ struct sk_buff {
     struct sk_buff *next;
     unsigned seq;
 };
-struct sk_buff_head { struct sk_buff *head, *tail; };
-struct en75_whnat_batch_slot {
-    struct sk_buff_head frames;
-    struct net_device *dev;
-    u16 vid;
-};
-struct en75_whnat_batch {
-    struct en75_whnat_batch_slot slot[EN75_WHNAT_MAX_VIFS];
-    u8 dev;
-};
-static void __skb_queue_head_init(struct sk_buff_head *q) { q->head = q->tail = NULL; }
-static void __skb_queue_tail(struct sk_buff_head *q, struct sk_buff *s) {
-    assert(!s->next);
-    if (q->tail) q->tail->next = s;
-    else q->head = s;
-    q->tail = s;
-}
-static struct sk_buff *__skb_dequeue(struct sk_buff_head *q) {
-    struct sk_buff *s = q->head;
-    if (s) {
-        q->head = s->next;
-        s->next = NULL;
-        if (!q->head) q->tail = NULL;
-    }
-    return s;
-}
 struct en75_foe_entry {
     unsigned ib1;
     struct { struct { unsigned sip, dip, sport, dport; } orig; } ipv4;
@@ -179,8 +154,9 @@ struct nf_hook_state;
 #define ip_fast_csum(h,n) 0
 #define rcu_dereference(d) (d)
 #define rcu_dereference_bh(d) (d)
-#define rcu_read_lock_bh() ((void)0)
-#define rcu_read_unlock_bh() ((void)0)
+static int rcu_depth;
+#define rcu_read_lock_bh() (++rcu_depth)
+#define rcu_read_unlock_bh() (assert(rcu_depth==1), --rcu_depth)
 #define atomic_inc(p) (++*(p))
 #define atomic_add(n,p) (*(p) += (n))
 #define dev_hold(d) (++(d)->refs)
@@ -194,12 +170,13 @@ struct nf_hook_state;
 #include "xmit.h"
 static int tx_rc, wifi_rc, tx, rx, drops, checks;
 #define en75_whnat_xmit(q,s) tx_rc
-static int next_seq, stop_at;
+static int next_seq;
+static bool detach_on_match;
 static int dev_queue_xmit(struct sk_buff *s) {
-    assert(!s->next && s->dev && s->dev->running && s->dev->refs == 1);
+    assert(!s->next && s->dev && s->dev->running && s->dev->refs == 0 && rcu_depth == 1);
     if (s->seq) assert(s->seq == ++next_seq);
     s->dev->tx_count++;
-    if (++tx == stop_at) s->dev->running = false;
+    tx++;
     return wifi_rc;
 }
 #define netif_receive_skb(s) (++rx)
@@ -208,7 +185,9 @@ static int dev_queue_xmit(struct sk_buff *s) {
 #define en75_ppe_check_skb(p,s,i,w) (++checks)
 /* Slot 7 belongs to VID 0xe02 (slot 0), slot 8 belongs to VID 0xe03 (slot 1). */
 static bool en75_whnat_match_down(struct en75_ppe *p, u16 slot, const u8 *d, u16 vid) {
-    (void)p; (void)d;
+    (void)d;
+    if (detach_on_match)
+        p->wifi.vifs[0].vif = NULL;
     return (slot == 7 && vid == 0xe02) || (slot == 8 && vid == 0xe03);
 }
 static u16 get_unaligned_be16(const u8 *p) { return (p[0] << 8) | p[1]; }
@@ -253,7 +232,6 @@ int main(void)
         .upstream = true,
         .vifs = { { .vif = NULL, .vid = 0xe02 }, { .vif = NULL, .vid = 0xe03 } },
     } };
-    struct en75_whnat_batch batch = {};
     _Alignas(4) u8 buf[96] = {}, original[96];
     struct sk_buff s = { .dev = &ap5, .data = buf+40, .mac = buf+26,
                          .len = 40, .protocol = htons(ETH_P_IP) };
@@ -279,9 +257,9 @@ int main(void)
     tx_rc = 0;
     assert(en75_whnat_ingress(&ppe,&s,NULL) == NF_STOLEN && !s.dev);
     assert(get_unaligned_be16(s.data+12) == 0x8100 && get_unaligned_be16(s.data+14) == 0xe02);
-    assert(!en75_whnat_rx(&ppe,&s,7,15,1,0,&batch)); /* physical port */
-    assert(en75_whnat_rx(&ppe,&s,7,15,0,0,&batch) && rx == 1 && checks == 1);
-    assert(!batch.dev && !ap5.refs);
+    assert(!en75_whnat_rx(&ppe,&s,7,15,1,0)); /* physical port */
+    assert(en75_whnat_rx(&ppe,&s,7,15,0,0) && rx == 1 && checks == 1);
+    assert(!ap5.refs);
 
     /* Cross-VID mismatch: valid 58-byte WHNAT frame for slot 7 (0xe02) tagged 0xe03 must drop in match_down */
     memcpy(buf, original, sizeof(buf));
@@ -290,9 +268,9 @@ int main(void)
     put_unaligned_be16(0x5678, s.data + 12);
     put_unaligned_be16(0xe03, s.data + 14);
     put_unaligned_be16(ETH_P_IP, s.data + 16);
-    assert(en75_whnat_rx(&ppe, &s, 7, 0x16, 1, 0, &batch) && drops == 1 && batch.dev == 0);
+    assert(en75_whnat_rx(&ppe, &s, 7, 0x16, 1, 0) && drops == 1);
 
-    /* Dual-band simultaneous batch in a single NAPI poll: 5 GHz (0xe02) + 2.4 GHz (0xe03) */
+    /* Each band must transmit before en75_whnat_rx returns. 5 GHz (0xe02) + 2.4 GHz (0xe03) */
     _Alignas(4) u8 tmpl5[sizeof(buf)], tmpl2[sizeof(buf)];
     memcpy(tmpl5, buf, sizeof(buf));
     put_unaligned_be16(0xe02, tmpl5 + 22 + 14);
@@ -306,36 +284,53 @@ int main(void)
     for (int i = 0; i < 4; i++) {
         memcpy(d5[i], tmpl5, sizeof(buf));
         f5[i] = (struct sk_buff){ .data = d5[i] + 22, .mac = d5[i] + 22, .len = 58 };
-        assert(en75_whnat_rx(&ppe, &f5[i], 7, 0x16, 1, 0, &batch));
+        assert(en75_whnat_rx(&ppe, &f5[i], 7, 0x16, 1, 0));
+        assert(ap5.tx_count == i+1 && !rcu_depth);
     }
     for (int i = 0; i < 3; i++) {
         memcpy(d2[i], tmpl2, sizeof(buf));
         f2[i] = (struct sk_buff){ .data = d2[i] + 22, .mac = d2[i] + 22, .len = 58 };
-        assert(en75_whnat_rx(&ppe, &f2[i], 8, 0x16, 1, 0, &batch));
+        assert(en75_whnat_rx(&ppe, &f2[i], 8, 0x16, 1, 0));
+        assert(ap2.tx_count == i+1 && !rcu_depth);
     }
-    assert(batch.dev == 3 && ap5.refs == 1 && ap2.refs == 1);
-    en75_whnat_batch_flush(&ppe, &batch);
-    assert(batch.dev == 0 && ap5.refs == 0 && ap2.refs == 0);
     assert(ap5.tx_count == 4 && ap2.tx_count == 3);
-    assert(ppe.wifi.downstream == 7 && ppe.wifi.batches == 2 && ppe.wifi.batched == 7);
+    assert(ppe.wifi.downstream == 7 && !ppe.wifi.batches && !ppe.wifi.batched);
 
-    /* Single-band teardown during batch drops only that band while peer band delivers */
+    /* Removing one AP between packets must not affect its peer. */
+    ppe.wifi.vifs[1].vif = NULL;
     ap5.tx_count = ap2.tx_count = 0;
     int drops_before = drops;
     for (int i = 0; i < 2; i++) {
         memcpy(d5[i], tmpl5, sizeof(buf));
         f5[i] = (struct sk_buff){ .data = d5[i] + 22, .mac = d5[i] + 22, .len = 58 };
-        assert(en75_whnat_rx(&ppe, &f5[i], 7, 0x16, 1, 0, &batch));
+        assert(en75_whnat_rx(&ppe, &f5[i], 7, 0x16, 1, 0));
         memcpy(d2[i], tmpl2, sizeof(buf));
         f2[i] = (struct sk_buff){ .data = d2[i] + 22, .mac = d2[i] + 22, .len = 58 };
-        assert(en75_whnat_rx(&ppe, &f2[i], 8, 0x16, 1, 0, &batch));
+        assert(en75_whnat_rx(&ppe, &f2[i], 8, 0x16, 1, 0));
     }
-    ppe.wifi.vifs[1].vif = NULL; /* 2.4 GHz disabled mid-poll */
-    en75_whnat_batch_flush(&ppe, &batch);
     assert(ap5.tx_count == 2 && ap2.tx_count == 0 && drops == drops_before + 2);
-    assert(batch.dev == 0 && ap5.refs == 0 && ap2.refs == 0);
+    assert(ap5.refs == 0 && ap2.refs == 0 && !rcu_depth);
+    /* A failed transmit consumes the frame too. Never submit/free it twice. */
+    int submitted = tx;
+    unsigned int down = ppe.wifi.downstream, failed = ppe.wifi.dropped;
+    for (int i = 0; i < 2; i++) {
+        wifi_rc = i ? NET_XMIT_DROP : NET_XMIT_CN;
+        memcpy(d5[i], tmpl5, sizeof(buf));
+        f5[i] = (struct sk_buff){ .data = d5[i] + 22, .len = 58, .seq = i + 1 };
+        assert(en75_whnat_rx(&ppe, &f5[i], 7, 0x16, 1, 0));
+        assert(tx == submitted + i + 1 && !rcu_depth);
+    }
+    assert(ppe.wifi.downstream == down+1 && ppe.wifi.dropped == failed+1);
+    assert(drops == drops_before + 2);
+    /* The slot disappears after initial lookup but before the TX handoff. */
+    detach_on_match = true;
+    memcpy(d5[0], tmpl5, sizeof(buf));
+    f5[0] = (struct sk_buff){ .data = d5[0] + 22, .len = 58 };
+    assert(en75_whnat_rx(&ppe, &f5[0], 7, 0x16, 1, 0));
+    assert(drops == drops_before + 3 && tx == submitted + 2);
+    assert(ppe.wifi.dropped == failed + 2 && !rcu_depth);
     return 0;
 }
 C
 "$work/test"
-echo "WHNAT dual-band host packet tests OK"
+echo "WHNAT dual-band immediate TX, teardown and single-consumption tests OK"

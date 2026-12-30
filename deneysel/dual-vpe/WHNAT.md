@@ -1,5 +1,13 @@
 # VC220-G3u v2 üzerinde deneysel WHNAT
 
+## RC.6 doğrudan gönderim denemesi
+
+[16 numaralı yama](../../overlay/package/kernel/econet-eth/patches/16-econet-eth-whnat-direct-tx.patch) ile QDMA alım işleyicisi, indirme paketlerini NAPI turu bitene kadar biriktirmeden ilgili Wi-Fi arayüzüne teslim eder. Arayüz, VID ve iletim durumu RCU okuma bölgesinde denetlenir. Her paket için `dev_queue_xmit()` bir kez çağrılır. 15 numaralı QDMA tampon düzeltmesi ve PPE önbellek temizleme davranışı korunur.
+
+`/sys/kernel/debug/econet_eth_ppe/stats` içindeki `whnat_direct=1` derlenen yolu gösterir. Gerçek kullanımda `whnat_enabled` sıfırdan büyükken `whnat_down` artmalı ve `whnat_batches` ile `whnat_batched` sıfır kalmalıdır. Geriye dönük uyumluluk için iki eski sayaç hâlâ okunabilir. `cache_flush_batched` ayrı bir PPE önbellek sayacıdır.
+
+Canlı VC220-G3u v2 doğrulamasında (5 GHz `phy1-ap0`, ONT/PPPoE, `whnat_direct=1`) 34,2 dakikalık izleme penceresinde **14,71 GB** WAN aktarımı (19,7 dk aktif indirme, ort. 99,41 Mbps, tepe 106,71 Mbps), **`9.600.056` hızlandırılmış paket**, toplam **4× `wifi reload`** (`logger_syslog_level` `2 → 1 → 2` ve WHNAT yeniden bağlanma), reload sonrası **~2,14 GB** aktarım ve 2+ dk boşta akış soğuması **0 düşme (`whnat_dropped=0`), 0 önbellek zaman aşımı, 0 çekirdek uyarısı ve 0 yeniden başlama** ile tamamlandı. Aşağıdaki eski sürüm ölçümleri doğrudan gönderim denemesine ait değildir.
+
 ## RC.5 / RC.6 yenilikleri (RCU + Çift Bant)
 
 [RC.6](../../cikti/rc6-local/README.md) ile LuCI’de **Ağ → Performans** üzerinden tek bant (`phy1-ap0` veya `phy0-ap0`) ya da **eş zamanlı çift bant (`both` → `phy1-ap0 phy0-ap0`)** seçilebilir. WHNAT kapalı (`whnat=0`, `whnat_qdma=0`) başlar.

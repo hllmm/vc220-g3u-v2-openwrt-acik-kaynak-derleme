@@ -122,7 +122,7 @@ EXPORT_SYMBOL(ecnt_shim_kfree);
 struct ecnt_lock_slot {
 	void *key;
 	spinlock_t lock;
-	int held;
+	unsigned int depth;
 	int owner_cpu;
 };
 
@@ -136,7 +136,7 @@ static void ecnt_init_locks(void)
 
 	for (i = 0; i < ECNT_LOCK_SLOTS; i++) {
 		ecnt_dmt_locks[i].key = NULL;
-		ecnt_dmt_locks[i].held = 0;
+		ecnt_dmt_locks[i].depth = 0;
 		ecnt_dmt_locks[i].owner_cpu = -1;
 		spin_lock_init(&ecnt_dmt_locks[i].lock);
 	}
@@ -178,18 +178,22 @@ unsigned long ecnt_shim_spin_lock_irqsave(void *legacy_lock)
 {
 	struct ecnt_lock_slot *slot = ecnt_get_lock_slot(legacy_lock);
 	unsigned long flags;
-	int cpu = raw_smp_processor_id();
+	int cpu;
 
-	if (unlikely(READ_ONCE(slot->held) && READ_ONCE(slot->owner_cpu) == cpu)) {
-		local_irq_save(flags);
-		pr_emerg("ecnt_dmt: spinlock reentrancy key=%px caller=%pS\n",
-			 legacy_lock, __builtin_return_address(0));
+	/* Pin this context before checking ownership. The legacy blob can
+	 * nest on one CPU; a nested restore must not release the outer lock.
+	 * Only the owning CPU touches depth, with local IRQs disabled.
+	 */
+	local_irq_save(flags);
+	cpu = raw_smp_processor_id();
+	if (unlikely(READ_ONCE(slot->owner_cpu) == cpu)) {
+		slot->depth++;
 		return flags;
 	}
 
-	spin_lock_irqsave(&slot->lock, flags);
+	spin_lock(&slot->lock);
+	slot->depth = 1;
 	WRITE_ONCE(slot->owner_cpu, cpu);
-	WRITE_ONCE(slot->held, 1);
 	return flags;
 }
 EXPORT_SYMBOL(ecnt_shim_spin_lock_irqsave);
@@ -198,7 +202,13 @@ void ecnt_shim_spin_unlock_irqrestore(void *legacy_lock, unsigned long flags)
 {
 	struct ecnt_lock_slot *slot = ecnt_get_lock_slot(legacy_lock);
 
-	WRITE_ONCE(slot->held, 0);
+	if (WARN_ON_ONCE(READ_ONCE(slot->owner_cpu) != raw_smp_processor_id() ||
+			 !slot->depth))
+		return;
+	if (--slot->depth) {
+		local_irq_restore(flags);
+		return;
+	}
 	WRITE_ONCE(slot->owner_cpu, -1);
 	spin_unlock_irqrestore(&slot->lock, flags);
 }
@@ -272,6 +282,11 @@ struct task_struct *ecnt_shim_kthread_create(int (*threadfn)(void *data),
 	t = kthread_create(threadfn, data, "%s", name);
 	if (IS_ERR(t))
 		return t;
+
+	/* Pin legacy DMT kthread to CPU0 (same VPE as dmt20 IRQ and tasklet)
+	 * so UP-era state inside tc3162_dmt.ko does not race across VPEs.
+	 */
+	kthread_bind(t, 0);
 
 	BUILD_BUG_ON(offsetof(struct ecnt_fake_task, flags) != 0x10);
 	memset(&ecnt_dmt_fake_task, 0, sizeof(ecnt_dmt_fake_task));

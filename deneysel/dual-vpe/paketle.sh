@@ -55,6 +55,25 @@ if [[ -f "$tree/package/kernel/econet-eth/patches/14-econet-eth-recheck-bridge-o
     [[ ${#mt76_dirs[@]} -eq 1 && -d "${mt76_dirs[0]}" ]]
     python3 -B "$root/tests/test_mt76_reload.py" "${mt76_dirs[0]}"
 fi
+if [[ -f "$tree/package/kernel/econet-eth/patches/15-econet-eth-qdma-rx-refill.patch" ]]; then
+    out="$root/cikti/rc6-qdma/$variant"
+    name="vc220-g3u-v2-rc6-qdma-$variant"
+    sh "$root/tests/test_qdma_refill.sh" "$(dirname "$kernel_dir")/econet-eth-2026.01.27~1db74f83"
+fi
+if [[ -f "$tree/package/kernel/econet-eth/patches/16-econet-eth-whnat-direct-tx.patch" ]]; then
+    out="$root/cikti/rc6-direct/$variant"
+    name="vc220-g3u-v2-rc6-direct-$variant"
+fi
+if [[ $variant == dsl ]]; then
+    cmp "$root/overlay/package/kernel/ecnt-dmt-612/ecnt_dmt_wrapper.c" \
+        "$tree/package/kernel/ecnt-dmt-612/ecnt_dmt_wrapper.c"
+    cmp "$root/overlay/package/kernel/econet-ptm/files/ecnt_dsl.init" \
+        "$tree/package/kernel/econet-ptm/files/ecnt_dsl.init"
+    python3 -B "$here/test_lock.py" "$tree"
+    bash "$root/tests/test_dsl_boot.sh" \
+        "$tree/package/kernel/econet-ptm/files/ecnt_dsl.init" \
+        "$tree/package/base-files/files/lib/functions.sh"
+fi
 temp=$(mktemp -d)
 trap 'rm -f "$temp/check"; rmdir "$temp"' EXIT
 cc -std=c99 -O2 -Wall -Wextra "$root/overlay/package/utils/vc220-check/src/vc220-check.c" -o "$temp/check"

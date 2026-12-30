@@ -88,6 +88,6 @@ start() {
 stop() {
 	[ -w /proc/ecnt_dsl/cmd ] && echo "kick 0" > /proc/ecnt_dsl/cmd
 	if [ -w /proc/ecnt_ptm/reset ]; then
-		echo 1 > /proc/ecnt_ptm/reset
+		echo 0 > /proc/ecnt_ptm/reset
 	fi
 }

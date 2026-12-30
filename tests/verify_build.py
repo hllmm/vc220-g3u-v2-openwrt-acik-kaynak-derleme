@@ -222,6 +222,9 @@ with tempfile.TemporaryDirectory() as temp:
     eth_module = 'lib/modules/6.18.39/econet-eth.ko'
     if whnat:
         ethernet = extract('-cat', eth_module)
+        if (ow/'package/kernel/econet-eth/patches/15-econet-eth-qdma-rx-refill.patch').is_file():
+            assert b'QDMA RX refill deferred at %u (end %u)' in ethernet
+            print('QDMA RX refill guard present, econet-eth.ko SHA256', hashlib.sha256(ethernet).hexdigest())
         # On this MIPS target a side effect inside net_xmit_eval() generated
         # two separate calls with the same skb. Check what was actually packed.
         ko_path = Path(temp) / 'econet-eth.ko'
@@ -229,6 +232,10 @@ with tempfile.TemporaryDirectory() as temp:
         reloc = sp.check_output(['readelf', '-Wr', ko_path], text=True)
         calls = re.findall(r'\bR_MIPS_26\s+\w+\s+__dev_queue_xmit\b', reloc)
         assert len(calls) == 1, f'expected one Wi-Fi TX call site, got {len(calls)}'
+        if (ow/'package/kernel/econet-eth/patches/16-econet-eth-whnat-direct-tx.patch').is_file():
+            assert b'whnat_direct   : 1' in ethernet
+            assert b'en75_whnat_batch_flush' not in ethernet
+            print('WHNAT direct TX marker present, no batch flush symbol')
         print('MIPS econet-eth.ko: single Wi-Fi TX call site OK')
         if rc3:
             assert b'whnat_batches ' in ethernet and b'whnat_batched ' in ethernet
@@ -264,6 +271,17 @@ with tempfile.TemporaryDirectory() as temp:
         b=extract('-cat',p)
         assert b[:6]==b'\x7fELF\x01\x02' and b[18:20]==b'\x00\x08',p
         if p.endswith('.ko'): assert b'vermagic=6.18.39' in b,p
+    dmt_mod = None
+    ptm_mod = None
+    if not opts.fiber:
+        dmt_mod = extract('-cat', 'lib/modules/6.18.39/ecnt_dmt_612.ko')
+        ptm_mod = extract('-cat', 'lib/modules/6.18.39/econet_ptm.ko')
+        assert b'spinlock reentrancy' not in dmt_mod, 'ecnt_dmt_612.ko built without balanced dsl-lock fix'
+        dmt_path = Path(temp) / 'ecnt_dmt_612.ko'
+        dmt_path.write_bytes(dmt_mod)
+        dmt_reloc = sp.check_output(['readelf', '-Wr', dmt_path], text=True)
+        assert re.search(r'\bR_MIPS_26\s+\w+\s+kthread_bind\b', dmt_reloc), 'ecnt_dmt_612.ko missing kthread_bind CPU0 pin'
+        print('DSL ecnt_dmt_612.ko: balanced nested spinlock and kthread_bind CPU0 pin OK, SHA256', hashlib.sha256(dmt_mod).hexdigest())
     print('Big-endian MIPS ELFs, module versions and embedded scripts OK')
     if opts.initramfs:
         image = opts.initramfs.read_bytes()
@@ -281,6 +299,9 @@ with tempfile.TemporaryDirectory() as temp:
             print('RAM image: WHNAT service, disabled defaults and performance UI match SquashFS')
         if whnat:
             assert ram[eth_module] == ethernet, 'WHNAT module differs in RAM image'
+        if not opts.fiber:
+            assert ram['lib/modules/6.18.39/ecnt_dmt_612.ko'] == dmt_mod, 'ecnt_dmt_612.ko differs in RAM image'
+            assert ram['lib/modules/6.18.39/econet_ptm.ko'] == ptm_mod, 'econet_ptm.ko differs in RAM image'
         if rc6_reload:
             for mod_name in ('lib/modules/6.18.39/mt76.ko', 'lib/modules/6.18.39/mt7615-common.ko'):
                 assert ram[mod_name] == extract('-cat', mod_name), f'{mod_name} differs in RAM image'

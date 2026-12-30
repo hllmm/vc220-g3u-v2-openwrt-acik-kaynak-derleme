@@ -50,7 +50,7 @@ union irq_bit { int index; };
 #define napi_schedule(n) ((void)0)
 struct napi_struct { int complete; };
 #define napi_complete(n) (++(n)->complete)
-#define napi_complete_done(n,d) (assert(flushed),napi_complete(n))
+#define napi_complete_done(n,d) (assert(processed),napi_complete(n))
 struct netdev_queue { int sent, bytes, packets, calls, stopped, wakes; };
 struct sk_buff { struct netdev_queue *dev; int len, freed; };
 union desc_msg { u32 raw[4]; };
@@ -88,10 +88,9 @@ struct en75_q_rx {
     struct napi_struct napi;
     struct en75_qdma *qdma;
     struct chain *qchain_regs;
-    u32 cpu_i, ndesc;
+    u32 cpu_i, next_rx, ndesc;
 };
-struct en75_whnat_batch { int dev; };
-static int map_error, flushed, available, polls, held;
+static int map_error, processed, available, polls, held;
 static void unlock(int **p) { assert(held && **p); held=**p=0; }
 static int *lock(int *p) { assert(!held && !*p); held=*p=1; return p; }
 #define guard(type) int *scope_lock __attribute__((cleanup(unlock))) = lock
@@ -105,15 +104,11 @@ static void netdev_tx_completed_queue(struct netdev_queue *q,int count,int bytes
     q->bytes+=bytes; q->packets+=count; q->calls++;
     assert(q->bytes<=q->sent);
 }
-static int en75_qdma_rx_process(struct en75_q_rx *q,int budget,struct en75_whnat_batch *b)
+static int en75_qdma_rx_process(struct en75_q_rx *q,int budget)
 {
     int n=available<budget ? available : budget;
-    available-=n; b->dev+=n; polls++;
+    available-=n; processed+=n; polls++;
     return n;
-}
-static void en75_whnat_batch_flush(struct en75_ppe *p,struct en75_whnat_batch *b)
-{
-    assert(!flushed); flushed=b->dev;
 }
 #include "path.h"
 int main(void)
@@ -133,9 +128,9 @@ int main(void)
     assert(EN75_RX_HEADROOM==64 && EN75_PTM_HEADROOM==32 && EN75_RX_ALIGN==2);
     assert(!en75_qdma_rx_napi_poll(&rx.napi,0) && !polls);
     available=128;
-    assert(en75_qdma_rx_napi_poll(&rx.napi,128)==128 && flushed==128 && !rx.napi.complete);
-    flushed=0; available=3;
-    assert(en75_qdma_rx_napi_poll(&rx.napi,128)==3 && flushed==3 && rx.napi.complete==1);
+    assert(en75_qdma_rx_napi_poll(&rx.napi,128)==128 && processed==128 && !rx.napi.complete);
+    processed=0; available=3;
+    assert(en75_qdma_rx_napi_poll(&rx.napi,128)==3 && processed==3 && rx.napi.complete==1);
     done->qdma=&dma; done->size=N; done->regs=&regs;
     q->ndesc=N; q->freelist_tail=N-1; q->qchain_regs=&chain;
     for (int i=0;i<N;i++) {

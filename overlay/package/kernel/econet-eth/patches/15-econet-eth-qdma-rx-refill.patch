@@ -1,0 +1,142 @@
+Subject: [PATCH] net: econet: track RX consumption independently of refill
+
+After a partial page pool refill, cpu_i only identifies the last buffer
+returned to hardware. Resuming from cpu_i + 1 can feed a consumed buffer
+to the network stack or WHNAT a second time. Track the consumer separately.
+Use the periodic RX kick to retry refill without a busy poll. Refuse a
+partially initialized ring and skip unowned buffers during teardown.
+
+--- a/econet_qdma.c
++++ b/econet_qdma.c
+@@ -51,6 +51,7 @@
+ 	struct en75_q_rx_ent		*entry;
+ 	struct desc			*desc;
+ 	u16				cpu_i;
++	u16				next_rx;
+ 
+ 	/* Not modified after init */
+ 	struct en75_qdma		*qdma;
+@@ -202,7 +203,7 @@
+ module_param_cb(rx_defer_ns, &en75_rx_defer_ns_ops, &rx_defer_ns, 0644);
+ MODULE_PARM_DESC(rx_defer_ns, "QDMA RX NAPI erteleme suresi ns (0..2000000, varsayilan 0)");
+ 
+-static void en75_fill_rx_queue(struct en75_q_rx *q, u32 end_i)
++static bool en75_fill_rx_queue(struct en75_q_rx *q, u32 end_i)
+ {
+ 	u32 ndesc = q->ndesc;
+ 	u32 cpu_i = (q->cpu_i + 1) % ndesc;
+@@ -217,8 +218,12 @@
+ 		page = page_pool_dev_alloc_frag(q->page_pool, &offset,
+ 						q->buf_size);
+ 
+-		if (!page)
++		if (!page) {
++			dev_warn_ratelimited(q->qdma->dev,
++					     "QDMA RX refill deferred at %u (end %u)\n",
++					     cpu_i, end_i);
+ 			break;
++		}
+ 
+ 		WARN_ON_ONCE(e->dma_addr);
+ 		e->buf = page_address(page) + offset;
+@@ -234,11 +239,12 @@
+ 			WRITE_ONCE(pdesc->msg.raw[i], 0);
+ 	}
+ 
+-	cpu_i = (cpu_i - 1) % ndesc;
++	cpu_i = (cpu_i + ndesc - 1) % ndesc;
+ 
+ 	WRITE_ONCE(q->cpu_i, cpu_i);
+ 	dma_wmb();
+ 	en75_wreg(cpu_i, &q->qchain_regs->rx_cpui);
++	return (cpu_i + 1) % ndesc == end_i;
+ }
+ 
+ static void en75_qdma_rx_process_one(struct en75_q_rx *q, u32 cpu_i,
+@@ -323,16 +329,18 @@
+ 	u32 cpu_i;
+ 	int done;
+ 
+-	/* The stored value of cpu_i is the last entry actually handled.
+-	 * Whereas hardware_i is the next entry that has not yet been received.
++	/* cpu_i tracks buffers returned to hardware.  If allocation
++	 * falls behind, packets already passed to the stack or the
++	 * WHNAT batch must never be consumed a second time.
+ 	 */
+-	cpu_i = (q->cpu_i + 1) % ndesc;
++	cpu_i = q->next_rx;
+ 
+ 	for (done = 0; done < budget && cpu_i != hardware_i; done++) {
+ 		en75_qdma_rx_process_one(q, cpu_i, dir, batch);
+ 		cpu_i = (cpu_i + 1) % ndesc;
+ 	}
+ 
++	q->next_rx = cpu_i;
+ 	en75_fill_rx_queue(q, cpu_i);
+ 
+ 	return done;
+@@ -456,6 +464,7 @@
+ 	struct en75_qdma *qdma = q->qdma;
+ 	struct en75_whnat_batch batch = {};
+ 	int cur, done = 0;
++	u32 next;
+ 
+ 	if (unlikely(!budget))
+ 		return 0;
+@@ -469,6 +478,7 @@
+ 	if (batch.dev)
+ 		en75_whnat_batch_flush(qdma->eth->ppe, &batch);
+ 
++	next = q->next_rx;
+ 	if (done < budget && napi_complete_done(napi, done)) {
+ 		union en75_irq_purpose purpose;
+ 		union irq_bit b;
+@@ -476,8 +486,10 @@
+ 		purpose = IRQ_PURPOSE(DONE, RX, q - &qdma->q_rx[0]);
+ 		b = en751221_irq_bit(purpose);
+ 		en75_qdma_set_irqmask(qdma, b, true);
+-		if (((q->cpu_i + 1) % q->ndesc) !=
+-		    en75_rreg(&q->qchain_regs->rx_hwi))
++		/* The periodic RX kick retries a partial refill.  Only
++		 * reschedule immediately for new packets.
++		 */
++		if (next != en75_rreg(&q->qchain_regs->rx_hwi))
+ 			napi_schedule(napi);
+ 	}
+ 
+@@ -896,8 +908,9 @@
+ 	/* en75_fill_rx_queue fills everything from current cpu index + 1 up to
+ 	 * but excluding end_i, so to fill every entry we run it with 0 to do
+ 	 * 1,2,3,[...],n, then we run it with 1 to do 0. */
+-	en75_fill_rx_queue(q, 0);
+-	en75_fill_rx_queue(q, 1);
++	if (!en75_fill_rx_queue(q, 0) || !en75_fill_rx_queue(q, 1))
++		return -ENOMEM;
++	q->next_rx = 1;
+ 
+ 	/* The RX hardware side considers that hwi == cpui means the queue is
+ 	 * full, not empty. Since cpui starts at 0, we initialize hwi to 1. */
+@@ -1276,10 +1289,11 @@
+ 
+ 	for (i = 0; i < q->ndesc; i++) {
+ 		struct en75_q_rx_ent *e = &q->entry[i];
+-		struct page *page = virt_to_head_page(e->buf);
++		struct page *page;
+ 
+-		if (WARN_ON_ONCE(!e->dma_addr))
++		if (!e->dma_addr)
+ 			continue;
++		page = virt_to_head_page(e->buf);
+ 
+ 		dma_sync_single_for_cpu(q->qdma->dev, e->dma_addr,
+ 					e->dma_len + EN75_RX_ALIGN,
+@@ -1303,7 +1317,8 @@
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+ 		struct en75_q_rx *q = &qdma->q_rx[i];
+ 		en75_qdma_destroy_rxq_locked(q);
+-		netif_napi_del(&q->napi);
++		if (q->napi.dev)
++			netif_napi_del(&q->napi);
+ 	}
+ 
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_done); i++) {

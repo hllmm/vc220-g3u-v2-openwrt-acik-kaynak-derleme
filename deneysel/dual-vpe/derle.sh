@@ -22,9 +22,10 @@ git -C "$tree" apply "$here/openwrt-vpe.patch"
 cp "$here"/92[345]-*.patch "$tree/target/linux/econet/patches-6.18/"
 if [[ $variant == fiber ]]; then
     python3 "$here/fiber.py" "$tree"
-else
-    git -C "$tree" apply --check "$here/dsl-lock.patch"
+elif git -C "$tree" apply --check "$here/dsl-lock.patch" 2>/dev/null; then
     git -C "$tree" apply "$here/dsl-lock.patch"
+else
+    git -C "$tree" apply --reverse --check "$here/dsl-lock.patch"
 fi
 make -C "$tree" defconfig
 make -C "$tree" download -j"$jobs"

@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Read-only VC220 diagnostic capture. Requires Paramiko and a known SSH key."""
+import argparse
+from datetime import datetime, timezone
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import struct
+import time
+
+import paramiko
+
+
+SAMPLE = r"""
+test "$(cat /tmp/sysinfo/board_name)" = tplink,vc220-g3u-v2 || exit 2
+cat /proc/sys/kernel/random/boot_id
+cut -d' ' -f1 /proc/uptime
+echo "available_kB $(awk '/MemAvailable:/{print $2}' /proc/meminfo)"
+echo "wan_rx $(cat /sys/class/net/wan/statistics/rx_bytes)"
+echo "wan_down $(cat /sys/class/net/wan/carrier_down_count)"
+echo "wan_s $(ubus -t 2 call network.interface.wan status | awk '/"uptime"/{print int($2)}')"
+echo "watchdog $(ubus -t 2 call system watchdog | awk -F'"' '/"status"/{print $4}')"
+awk '/mt7615e|econet_eth-0.0| timer$/{print "irq_"$NF,$2+$3}' /proc/interrupts
+awk '/^(whnat_enabled |whnat_down |whnat_dropped |cache_flush_timeout |active_flows |bind_ok |flow_add |flow_del )/{print $1,$3}' /sys/kernel/debug/econet_eth_ppe/stats
+awk 'NR>1{s+=$3} END{print "txq_5g",s+0}' /sys/kernel/debug/ieee80211/phy1/mt76/xmit-queues
+for n in 0 1; do
+    a=phy$n-ap0
+    echo "ap$n $(ubus -t 2 call hostapd.$a get_status 2>/dev/null | awk -F'"' '/"status"/{print $4}')"
+    timeout 2 iw dev "$a" station dump 2>/dev/null | awk -v n="$n" '
+      /^Station /{c++} /tx bytes:/{b+=$3} /tx retries:/{r+=$3} /tx failed:/{f+=$3}
+      END{printf "clients%d %d\ntx_bytes%d %.0f\nretries%d %d\nfailed%d %d\n",n,c,n,b,n,r,n,f}'
+done
+"""
+
+# Fixed filters avoid recording customer configuration or unrelated system logs.
+ERRORS = r"""
+for file in /sys/fs/pstore/*; do
+    test -f "$file" || continue
+    echo "pstore $(basename "$file")"
+    grep -Ei 'QDMA RX refill|call trace|kernel panic|oops:|lockup|rcu.*stall|watchdog|reboot:|WHNAT (phy|off)|ecc:' "$file" | tail -35
+done
+"""
+LIVE = r"""dmesg | grep -Ei 'QDMA RX refill|mt7663:|cache flush timeout|WARNING: CPU|soft lockup|hard lockup|rcu.*stall' | tail -8"""
+
+
+def read(client, script):
+    _, stdout, stderr = client.exec_command(script, timeout=10)
+    data = stdout.read().decode("utf-8", "replace")
+    if stdout.channel.recv_exit_status():
+        raise RuntimeError("Cihaz veya komut doğrulanamadı")
+    return data
+
+
+def scrub(text):
+    return re.sub(r"(?i)(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", "[station]", text)
+
+
+def collect(args, password):
+    previous = None
+    client = None
+    stop = time.monotonic() + args.seconds
+    with args.output.open("x", encoding="utf8") as log:
+        try:
+            while time.monotonic() < stop:
+                record = {"utc": datetime.now(timezone.utc).isoformat()}
+                try:
+                    if client is None:
+                        client = paramiko.SSHClient()
+                        client.load_system_host_keys(str(Path.home()/".ssh"/"known_hosts"))
+                        sock = socket.socket()
+                        try:
+                            sock.settimeout(5)
+                            if args.if_index:
+                                sock.setsockopt(socket.IPPROTO_IP, 31, struct.pack("!I", args.if_index))
+                            if args.source:
+                                sock.bind((args.source, 0))
+                            sock.connect((args.host, 22))
+                            client.connect(args.host, username="root", password=password,
+                                           sock=sock, look_for_keys=False, allow_agent=False,
+                                           timeout=5, auth_timeout=6, banner_timeout=6)
+                        except Exception:
+                            sock.close()
+                            raise
+                    boot, uptime, *lines = read(client, SAMPLE).splitlines()
+                    record.update(boot=boot, uptime=float(uptime))
+                    for line in lines:
+                        key, _, value = line.partition(" ")
+                        record[key] = int(value) if value.isdigit() else value or None
+                    if boot != previous:
+                        record["event"] = "new_boot" if previous else "start"
+                        record["pstore"] = scrub(read(client, ERRORS))
+                        previous = boot
+                    record["warnings"] = scrub(read(client, LIVE))
+                except (paramiko.AuthenticationException, paramiko.BadHostKeyException):
+                    raise
+                except (OSError, EOFError, paramiko.SSHException) as error:
+                    if "known_hosts" in str(error):
+                        raise
+                    record["error"] = type(error).__name__
+                    if client is not None:
+                        client.close()
+                        client = None
+                log.write(json.dumps(record, ensure_ascii=False) + "\n")
+                log.flush()
+                print(record["utc"], record.get("event", record.get("error", "ok")),
+                      record.get("uptime"), record.get("whnat_down"), flush=True)
+                time.sleep(max(0, min(args.interval, stop - time.monotonic())))
+        finally:
+            if client is not None:
+                client.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--host", default="192.168.2.1")
+    parser.add_argument("--source", help="Local IPv4 address on the router-facing interface")
+    parser.add_argument("--if-index", type=int, help="Windows IPv4 interface index")
+    parser.add_argument("--seconds", type=int, default=1800)
+    parser.add_argument("--interval", type=float, default=5)
+    args = parser.parse_args()
+    if args.if_index and os.name != "nt":
+        parser.error("--if-index requires Windows")
+    if args.interval < 1 or args.seconds <= 0:
+        parser.error("Use a positive duration and an interval of at least one second")
+    collect(args, getpass.getpass("SSH parolası "))
+
+
+if __name__ == "__main__":
+    main()

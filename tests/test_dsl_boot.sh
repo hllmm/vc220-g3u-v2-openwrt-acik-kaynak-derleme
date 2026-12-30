@@ -4,7 +4,7 @@ set -e
 service=${1:-overlay/package/kernel/econet-ptm/files/ecnt_dsl.init}
 lib=${2:-/lib/functions.sh}
 work=$(mktemp -d)
-trap 'rm -f "$work/init" "$work/cmd" "$work/calls" "$work/ip"; rmdir "$work"' EXIT
+trap 'rm -f "$work/init" "$work/cmd" "$work/calls" "$work/ip" "$work/reset"; rmdir "$work"' EXIT
 sed -e "s|> /proc/ecnt_dsl/cmd|>> $work/cmd|g" \
     -e "s|/proc/ecnt_dsl/cmd|$work/cmd|g" -e "s|/sys/module/|$work/|g" \
     -e "s|/proc/ecnt_ptm/reset|$work/reset|g" "$service" > "$work/init"
@@ -72,3 +72,9 @@ run_case eth1.35 1 on device "" 30 15360
 run_case eth1.35 1 on device "" 1 32767
 run_case eth1.35 1 on device "" 31 32767
 run_case eth1.35 1 on device "" abc 32767
+: > "$work/cmd"
+: > "$work/reset"
+stop
+[ "$(cat "$work/cmd")" = "kick 0" ]
+[ "$(cat "$work/reset")" = "0" ]
+echo "OK stop (kick 0, ptm reset 0)"

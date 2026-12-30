@@ -115,7 +115,23 @@ bash deneysel/dual-vpe/derle.sh dsl
 bash deneysel/dual-vpe/derle.sh fiber
 ```
 
-Güncel kaynaklar `cikti/rc6-reload/` altındaki `dsl/` ve `fiber/` dizinlerine paketlenir. Önceki çıktılar `cikti/rc6-local/`, `cikti/rc5-local/`, `cikti/rc4-local/`, `cikti/rc3-local/`, `cikti/dual-vpe/` ve `cikti/whnat/` altında korunur. `initramfs-kernel.bin` RAM için çekirdek çıktısıdır. Bu cihazın önyükleyicisiyle yüklenebilirliği doğrulanmadı. `sysupgrade.bin` ayrı bir yükseltme imajıdır. Deneme betikleri cihaza bağlanmaz ve flash'a yazmaz.
+16 numaralı yamayla derlenen profil `cikti/rc6-direct/dsl/` veya `cikti/rc6-direct/fiber/` dizinine paketlenir. Önceki `cikti/rc6-qdma/` ve `cikti/rc6-reload/` çıktıları korunur. `initramfs-kernel.bin` RAM için çekirdek çıktısıdır. Bu cihazın önyükleyicisiyle yüklenebilirliği doğrulanmadı. `sysupgrade.bin` ayrı bir yükseltme imajıdır. Deneme betikleri cihaza bağlanmaz ve flash'a yazmaz.
+
+QDMA alım halkasında işlenen son paket ile donanıma geri verilen son tampon ayrı ayrı izlenir. `tests/test_qdma_refill.sh` paketleme sırasında hazırlanmış sürücü kaynaklarının bir kopyasında eski ve yeni davranışı karşılaştırır. Ayrıca imajdaki `econet-eth.ko` içinde uyarı metni aranır. Çalışan cihazda `QDMA RX refill deferred` görülmesi, alım halkasının o anda yeni tampon beklediğini gösterir.
+
+DSL profilinde `ecnt_dmt_wrapper.c` dengeli iç içe spinlock (`depth`) ve `AdslTaskProc_thread` CPU0 sabitlemesi (`kthread_bind`) doğrudan overlay içinde tutulur; `ecnt_dsl.init` `stop()` sırasında PTM reset hattını `0` (reset hold) konumuna alır. `paketle.sh` ve `verify_build.py` bu ikili işaretleri, `test_lock.py` ve `test_dsl_boot.sh` ile birlikte her DSL paketlemesinde doğrular.
+
+### Kesinti sırasında PC'ye kayıt
+
+`kararlilik-izle.py` Paramiko ile SSH üzerinden yalnızca okuma yapar. PC'nin `~/.ssh/known_hosts` dosyasında cihazın doğrulanmış anahtarı bulunmalıdır. Parola terminalden alınır. Varsayılan süre 30 dakika, örnek aralığı 5 saniyedir. Yeni bir çıktı adı kullanın.
+
+```powershell
+py -3.10 deneysel/dual-vpe/kararlilik-izle.py vc220-izleme.jsonl
+```
+
+Windows'ta birden fazla ağ bağlantısı varsa `Get-NetIPAddress -AddressFamily IPv4` çıktısındaki ilgili IP ve arabirim numarası `--source` ve `--if-index` ile seçilebilir. Yalnızca telefondan yapılan ölçüm, telefonun ağ değiştirmesi ile cihaz kilitlenmesini her zaman ayırt edemez. Ethernet üzerinden gözlem bu belirsizliği azaltır.
+
+Bağlantı sorunu `error` satırı üretir. Erişim döndüğünde farklı açılış kimliği görülürse betik `new_boot` kaydına filtrelenmiş pstore satırlarını ekler. `start` kaydındaki pstore verisi ölçümden önceki açılışa aittir. Kimlik değişimi yeniden başlamayı gösterir, sebebi ayrıca incelenmelidir.
 
 ## Cihazda ölçüm
 
