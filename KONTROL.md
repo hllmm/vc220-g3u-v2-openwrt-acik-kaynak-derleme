@@ -54,7 +54,18 @@ Linux'ta Python 3 ve bir C derleyicisiyle, proje kökünde çalıştırın.
 python3 -B -m unittest discover -s tests -v
 ```
 
-Testler geçici, açılış yapamayan örnekler üretir. Doğru düzenin kabulünü ve yanlış kimlik, bozuk gövde, eksik blok, hatalı UBI, LZMA ve boyut bilgilerinin reddini denetler. Modeme erişmez.
+RC.7 testleri PTM sıfırlama hatalarını, WHNAT geçişlerini ve SSH kesintilerini yerel olarak canlandırır. Derleme ağacına bağlı ülke kodu ve rpcd testlerini de çalıştırmak için `OWRT_DIR` değişkenini verin. LuCI testi Node.js gerektirir.
+
+```sh
+OWRT_DIR="$HOME/openwrt-vc220-vpe-dsl" python3 -B -m unittest discover -s tests -v
+node tests/test_performance.js
+for profil in dsl fiber; do
+    bash deneysel/dual-vpe/paketle.sh "$profil" "$HOME/openwrt-vc220-vpe-$profil" || exit 1
+    (cd "cikti/rc7-stability/$profil" && sha256sum -c SHA256SUMS) || exit 1
+done
+```
+
+İmaj testleri geçici, açılış yapamayan örnekler üretir. Doğru düzenin kabulünü ve yanlış kimlik, bozuk gövde, eksik blok, hatalı UBI, LZMA ve boyut bilgilerinin reddini denetler. Modeme erişmez.
 
 Tam derleme sonrası yerel çıktının içeriğini yeniden denetlemek için aynı derleme ağacını kullanın. Betik ağacın `unsquashfs4` aracını kullanır ve modeme bağlanmaz.
 

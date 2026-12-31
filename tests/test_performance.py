@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run RC.4/RC.5 init, hotplug, tuning, and rpcd code with local fixtures."""
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess as sp
@@ -12,7 +13,8 @@ if not __debug__:
 
 repo = Path(__file__).resolve().parents[1]
 source = repo / 'overlay/target/linux/econet/base-files'
-tree = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
+tree_arg = sys.argv[1] if __name__ == '__main__' and len(sys.argv) > 1 else os.getenv('OWRT_DIR')
+tree = Path(tree_arg).resolve() if tree_arg else None
 base = (tree / 'target/linux/econet/base-files') if tree else source
 
 if tree:
@@ -245,6 +247,49 @@ check active "phy0-ap0 phy1-ap0"
 stop_service
 check stopped 0
 start_service
+check active "phy1-ap0 phy0-ap0"
+
+# RC.7: the driver's selected names can survive a bridge state transition.
+echo 4 > phy0-ap0/brport/state
+run_watcher "phy1-ap0 phy0-ap0" 1
+check waiting 0
+echo 3 > phy0-ap0/brport/state
+retry
+check active "phy1-ap0 phy0-ap0"
+mode=managed
+run_watcher "phy1-ap0 phy0-ap0" 6
+check waiting 0
+[ "$(cat "$last_error")" = not_ap_mode ]
+mode=AP
+retry
+echo 1 > phy1-ap0/master/bridge/vlan_filtering
+run_watcher "phy1-ap0 phy0-ap0" 1
+check vlan 0
+echo 0 > phy1-ap0/master/bridge/vlan_filtering
+retry
+rm phy0-ap0/master/bridge/vlan_filtering
+retry
+check waiting 0
+echo 0 > phy0-ap0/master/bridge/vlan_filtering
+retry
+check active "phy1-ap0 phy0-ap0"
+(
+    disable_whnat() { return 1; }
+    echo 1 > phy0-ap0/master/bridge/vlan_filtering
+    for i in 1 2 3 4 5; do retry; done
+    check error "phy1-ap0 phy0-ap0"
+    [ "$(cat "$last_error")" = disable_failed ]
+    sqm=1
+    retry
+    check error "phy1-ap0 phy0-ap0"
+    sqm=0 hw=0
+    retry
+    check error "phy1-ap0 phy0-ap0"
+)
+run_watcher "phy1-ap0 phy0-ap0" 1
+check vlan 0
+echo 0 > phy0-ap0/master/bridge/vlan_filtering
+retry
 check active "phy1-ap0 phy0-ap0"
 on=0
 start_service

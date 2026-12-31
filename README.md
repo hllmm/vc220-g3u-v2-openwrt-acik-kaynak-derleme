@@ -2,15 +2,20 @@
 
 [İsteğe bağlı çift VPE denemesi ve ölçüm rehberi](deneysel/dual-vpe/README.md) — DSL destekli ve yalnızca Ethernet kullanan iki profil ayrı dizinde derlenir. Bu sayfadaki standart derleme çift VPE yamalarını uygulamaz.
 
-[Deneysel WHNAT ve 5 GHz test rehberi](deneysel/dual-vpe/WHNAT.md) — `09`–`19` yamaları Wi-Fi arayüzleri için varsayılanı kapalı RCU/doğrudan gönderimli MIPS fastpath CPU–PPE aktarımı (`whnat_direct=1`, `whnat_fastpath=1`, tek veya eş zamanlı çift bant, isteğe bağlı `whnat_ipv6=0` + EN751221 FOE v1 ofset 52 `act_dp` ve `whnat_down6` telemetrisi) ekler; `mt76` `909` yaması ise CPU1 DMA bölme ve TX cleanup yükünü azaltır. Canlı VC220 testinde 5 GHz (`phy1-ap0`) üzerinde `102,32 Mbit/s` indirmede toplam CPU `%50,6 → %41,1` (`rx_defer=2/50000`, CPU0 `%25,3`, 0 düşme), `whnat_ipv6=1` ile 46 dakikalık gerçek ev kullanımında `2,51 milyon+` IPv6 paketi (~4,01 GB) 0 düşme ile doğrulandı; kablolu Ethernet'te `100,97 Mbit/s` `%3,7` CPU ölçüldü. Gönderme (`whnat_qdma=1`) ve fiziksel VDSL hattı henüz sınanmadı.
+[Deneysel WHNAT ve 5 GHz test rehberi](deneysel/dual-vpe/WHNAT.md) — `09`–`20` yamaları Wi-Fi arayüzleri için varsayılanı kapalı RCU/doğrudan gönderimli MIPS fastpath CPU–PPE aktarımı (`whnat_direct=1`, `whnat_fastpath=1`, tek veya eş zamanlı çift bant, isteğe bağlı `whnat_ipv6=0` + EN751221 FOE v1 ofset 52 `act_dp` ve `whnat_down6` telemetrisi) ekler; `mt76` `909` yaması ise CPU1 DMA bölme ve TX cleanup yükünü azaltır. Önceki RC.6 sürümünün canlı VC220 testinde 5 GHz (`phy1-ap0`) üzerinde `102,32 Mbit/s` indirmede toplam CPU `%50,6 → %41,1` (`rx_defer=2/50000`, CPU0 `%25,3`, 0 düşme), `whnat_ipv6=1` ile 46 dakikalık gerçek ev kullanımında `2,51 milyon+` IPv6 paketi (~4,01 GB) 0 düşme ile doğrulandı; kablolu Ethernet'te `100,97 Mbit/s` `%3,7` CPU ölçüldü. Gönderme (`whnat_qdma=1`) ve fiziksel VDSL hattı henüz sınanmadı.
 
-> **Deneysel sürüm.** Bir VC220-G3u v2 üzerinde iki çift VPE profili de açıldı ve Ethernet üzerinden PPPoE ile internete bağlandı. Gerçek VDSL hattında senkron ve PPPoE henüz sınanmadı. Stok TP-Link arayüzüne `sysupgrade.bin` yüklemeyin.
+> **Deneysel sürüm.** Önceki denemelerde bir VC220-G3u v2 üzerinde iki çift VPE profili de açıldı ve Ethernet üzerinden PPPoE ile internete bağlandı. Gerçek VDSL hattında senkron ve PPPoE henüz sınanmadı. Stok TP-Link arayüzüne `sysupgrade.bin` yüklemeyin.
 
 Bu çalışma [sarss58'in derleme projesine](https://github.com/sarss58/vc220-g3u-v2-openwrt-acik-kaynak-derleme/tree/8f40639a4dbdd282c7eaa065118d4bbe4b98785a) dayanır. Fiber ve VDSL arasında geçiş yapmak için **çift VPE DSL** profilini seçin. `fiber` profili DSL sürücülerini içermez.
 
 ## Hazır imaj seçimi
 
-[v0.1.0-rc.6 deneysel sürümünü indir](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/tag/v0.1.0-rc.6) · [SHA-256 değerleri](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/download/v0.1.0-rc.6/SHA256SUMS)
+[v0.1.0-rc.7 deneysel sürümünü indir](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/tag/v0.1.0-rc.7) · [SHA-256 değerleri](https://github.com/hllmm/vc220-g3u-v2-openwrt-acik-kaynak-derleme/releases/download/v0.1.0-rc.7/SHA256SUMS)
+
+- DSL profilinde PTM durum okuması sıfırlamayla aynı kilidi kullanır. Başarısız sıfırlama hata döndürür (`/proc/ecnt_ptm/status` → `last_reset_error`).
+- Her iki profilde de WHNAT köprü, VLAN ve AP durumlarını düzenli yeniden denetler. [IPv6 hızlandırma kipini değiştirmek](deneysel/dual-vpe/WHNAT.md) için önce WHNAT bağlantılarını kapatın (etkin AP varken `EBUSY` döner).
+- Bellek tükenirse çekirdek bellek açmak için bir süreci sonlandırabilir (`vm.panic_on_oom=0`). Donanım watchdog'u ve `pstore` etkin kalır.
+- İmaj içi sürüm etiketi `/etc/vc220-release` yolundadır (`v0.1.0-rc.7`); [PC izleyicisi](deneysel/dual-vpe/README.md#kesinti-sırasında-pcye-kayıt) eksik SSH örneklerinden sonra yeniden bağlanır ve bellek tükenmesi olaylarını da izler.
 
 | Kullanım | İmaj dosyasının sonu | Temiz kurulumdaki WAN |
 | --- | --- | --- |
@@ -19,7 +24,7 @@ Bu çalışma [sarss58'in derleme projesine](https://github.com/sarss58/vc220-g3
 
 **Sadece uyumlu OpenWrt kurulu VC220-G3u v2 için.** [Ön kontrolleri](KONTROL.md) tamamlayın. İndirdiğiniz dosyayı `SHA256SUMS` ile karşılaştırın. İmaj kontrolünü zorla geçmeyin. Önceki ayarlar korunuyorsa tablodaki WAN varsayılanları uygulanmayabilir. Fiberde PPPoE veya VLAN gerekiyorsa [WAN seçimini](#wan-seçimi) sağlayıcınıza göre yapın. Temiz kurulumda yönetici parolasını belirleyin.
 
-Bu sürümde `dsl` imajı bir VC220-G3u v2 üzerinde `sysupgrade` ile yüklenip doğrulandı (çift VPE, Ethernet PPPoE IPv4+IPv6, WHNAT MIPS fastpath `17`–`19` + `mt76` DMA `909`, `whnat_ipv6=1` ile 2,51M+ canlı IPv6 WHNAT paketi / 0 düşme, 5 GHz `102,32 Mbit/s` `%41,1` toplam CPU (`rx_defer=2/50000`), Ethernet `100,97 Mbit/s` `%3,7` CPU, donanım watchdog + temiz `ramoops`, güncel 5 sekmeli **Ağ → Performans** LuCI arayüzü (`whnat_down6` dahil) ve dengeli DSL SMP kilidi + CPU0 sabitlemesi). WHNAT, `whnat_ipv6` ve `rx_defer` varsayılan olarak kapalı (`0`) başlar. `fiber` imajı derleme ve tüm içerik/birim testlerinden geçti, fiziksel cihaza henüz yüklenmedi.
+`v0.1.0-rc.7` sürümünde `dsl` imajı bir VC220-G3u v2 üzerinde ayarlar korunarak (`sysupgrade -f`, 32/32 dosya eşleşti, stok yuva `mtd4` değişmedi) canlı olarak doğrulandı: çift VPE (`0-1`), Ethernet `wan.35` PPPoE IPv4+IPv6, `vm.panic_on_oom=0` dahil 13/13 `sysctl` kuralı, Yama 20 `whnat_ipv6` kilidi (etkinken `EBUSY`, ayrıkken `1 → 0 → 1` ve 0,39 sn'de yeniden bağlanma), `vc220-whnat-watch`, `ubus call vc220 status` ve LuCI (`HTTP 200`); 45 sn Ethernet tam yükte IPv4 **97,35 Mbps** (`%6,1` CPU, `%99,999` PPE HWNAT) ve IPv6 **96,68 Mbps** (`%5,4` CPU, `%99,998` PPE HWNAT), 21,7 dk sürekli canlı izlemede **1,83 GB** WAN aktarımı ve `115.261` `whnat_down` / `100.311` `whnat_down6` paketi **0 düşme, 0 `cache_flush_timeout`, 0 `oom_kill` ve 0 yeniden başlama** ile işlendi. WHNAT, `whnat_ipv6` ve `rx_defer` temiz kurulumda kapalı (`0`) başlar. `fiber` imajı derleme ve tüm çevrimdışı/birim testlerinden geçti, fiziksel cihaza henüz yüklenmedi; fiziksel VDSL hattı, `whnat_qdma=1` gönderme yolu ve 24–72 saatlik uzun süreli kullanım henüz sınanmadı.
 
 ## Kaynaktan derleme
 

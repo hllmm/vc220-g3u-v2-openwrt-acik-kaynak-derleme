@@ -167,7 +167,7 @@ Subject: [PATCH] net: dsa: mt7530: add EcoNet EN751221 MMIO internal switch supp
  		return;
  
  	mask = BIT(cpu_dp->index);
-@@ -3377,6 +3416,16 @@
+@@ -3377,5 +3416,15 @@
  		.phy_write_c45 = mt7531_ind_c45_phy_write,
  		.mac_port_get_caps = en7581_mac_port_get_caps,
  	},

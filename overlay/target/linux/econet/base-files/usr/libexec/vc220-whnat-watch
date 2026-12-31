@@ -1,7 +1,7 @@
 #!/bin/sh
 # NETDEV_GOING_DOWN or a bridge change clears the driver's AP selection.
-# Keep steady-state monitoring to one sysfs read. Back off progressively on
-# transient waits or hard errors, and stay quiet after fallback until reload.
+# Check bridge state on each pass. Also revalidate AP mode, SQM and firewall
+# every sixth healthy poll in case a configuration event was missed.
 
 control=/sys/class/net/eth0/device/whnat
 state=/var/run/vc220-whnat.state
@@ -10,6 +10,7 @@ backoff_file=/var/run/vc220-whnat.backoff
 want="$1"
 delay=5
 last_logged=-1
+healthy_polls=0
 
 matches_want() {
 	[ "$1" = "$want" ] && return 0
@@ -25,12 +26,24 @@ write_backoff() {
 	last_logged="$1"
 }
 
+bridge_ready() {
+	local ap value
+	for ap in $want; do
+		read -r value 2>/dev/null < "/sys/class/net/$ap/brport/state" && [ "$value" = 3 ] || return 1
+		read -r value 2>/dev/null < "/sys/class/net/$ap/master/bridge/vlan_filtering" && [ "$value" = 0 ] || return 1
+	done
+}
+
 while sleep "$delay"; do
-	if [ -r "$control" ] && read -r current < "$control" && matches_want "$current"; then
+	if read -r st 2>/dev/null < "$state" && [ "$st" = active ] &&
+	   read -r current 2>/dev/null < "$control" && matches_want "$current" &&
+	   bridge_ready && [ "$healthy_polls" -lt 5 ]; then
+		healthy_polls=$((healthy_polls + 1))
 		delay=5
 		write_backoff 0
 		continue
 	fi
+	healthy_polls=0
 
 	st="$(cat "$state" 2>/dev/null)"
 	case "$st" in

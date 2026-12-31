@@ -105,13 +105,23 @@ matches_target() {
 	return 1
 }
 
+# Never advertise fallback, SQM or a blocked port while an AP is still bound.
+disable_checked() {
+	if ! disable_whnat; then
+		set_state error
+		set_error disable_failed
+		return 1
+	fi
+	return 0
+}
+
 record_hard_failure() {
 	local st="$1" err="$2" count
+	disable_checked || return 0
 	set_error "$err"
 	inc_file "$failures"
 	count="$(read_int "$failures")"
 	if [ "$count" -ge "$MAX_FAILURES" ]; then
-		disable_whnat || true
 		echo 0 > "$backoff"
 		set_state fallback
 		set_error "max_retries:$err"
@@ -121,7 +131,7 @@ record_hard_failure() {
 }
 
 retry() {
-	local want ap current vlan_filt sqm_rc
+	local want ap current vlan_filt port_state sqm_rc
 	# rc.common serializes this command with start, reload and stop via procd.
 	if [ ! -r "$target" ]; then
 		return 0
@@ -141,7 +151,7 @@ retry() {
 	sqm_rc=0
 	is_sqm_active || sqm_rc=$?
 	if [ "$sqm_rc" = 0 ]; then
-		disable_whnat || true
+		disable_checked || return 0
 		set_state sqm
 		set_error sqm_active
 		return 0
@@ -151,7 +161,7 @@ retry() {
 	fi
 
 	if ! is_hw_offload_ready; then
-		disable_whnat || true
+		disable_checked || return 0
 		set_state firewall
 		set_error hw_offload_off
 		return 0
@@ -163,17 +173,30 @@ retry() {
 		return 0
 	fi
 
-	# Verify bridge VLAN filtering on every target AP before accepting active or enabling.
+	# The AP name can survive a bridge or wireless mode change.
 	for ap in $want; do
-		vlan_filt="$(cat "/sys/class/net/$ap/master/bridge/vlan_filtering" 2>/dev/null)"
-		if [ "$vlan_filt" = 1 ]; then
-			disable_whnat || true
+		if ! read -r vlan_filt 2>/dev/null < "/sys/class/net/$ap/master/bridge/vlan_filtering" ||
+		   ! read -r port_state 2>/dev/null < "/sys/class/net/$ap/brport/state" ||
+		   [ "$port_state" != 3 ]; then
+			disable_checked || return 0
+			set_state waiting
+			set_error brport_not_forwarding
+			return 0
+		fi
+		if [ "$vlan_filt" != 0 ]; then
 			record_hard_failure vlan bridge_vlan_filtering
+			return 0
+		fi
+		if ! iw dev "$ap" info 2>/dev/null | grep -q '^[[:space:]]*type AP$'; then
+			disable_checked || return 0
+			set_state waiting
+			set_error not_ap_mode
 			return 0
 		fi
 	done
 
 	if read -r current < "$control" && matches_target "$current" "$want"; then
+		[ "$(cat "$state" 2>/dev/null)" = active ] && [ -f "$seen" ] && return 0
 		echo 0 > "$failures"
 		echo 0 > "$backoff"
 		set_state active
@@ -182,27 +205,6 @@ retry() {
 		fi
 		return 0
 	fi
-
-	for ap in $want; do
-		if [ "$(cat "/sys/class/net/$ap/brport/state" 2>/dev/null)" != 3 ]; then
-			if ! disable_whnat; then
-				record_hard_failure error disable_failed
-				return 0
-			fi
-			set_state waiting
-			set_error brport_not_forwarding
-			return 0
-		fi
-		if ! iw dev "$ap" info 2>/dev/null | grep -q '^[[:space:]]*type AP$'; then
-			if ! disable_whnat; then
-				record_hard_failure error disable_failed
-				return 0
-			fi
-			set_state waiting
-			set_error not_ap_mode
-			return 0
-		fi
-	done
 
 	if echo "$want" > "$control" && read -r current < "$control" && matches_target "$current" "$want"; then
 		if [ -f "$seen" ]; then

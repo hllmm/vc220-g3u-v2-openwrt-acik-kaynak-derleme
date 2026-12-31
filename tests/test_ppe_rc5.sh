@@ -1,5 +1,5 @@
 #!/bin/sh
-# Reconstruct econet_ppe.{c,h} from patches 05..12, verify --fuzz=0, and
+# Reconstruct econet_ppe.{c,h} through patch 20, verify --fuzz=0, and
 # exercise cache flush telemetry, timeout bypass, batched WHNAT flush, and
 # RC.6 lockless RCU WHNAT ownership verification (kfree_rcu + zero spinlock).
 set -eu
@@ -52,6 +52,7 @@ patches = [
     '17-econet-eth-whnat-hotpath-opt.patch',
     '18-econet-eth-tx-batch-vdsl-and-ipv6-whnat.patch',
     '19-econet-eth-ipv6-whnat-actdp-and-stats.patch',
+    '20-econet-eth-whnat-ipv6-guard.patch',
 ]
 for pname in patches:
     sub = extract_file_patch(root / 'overlay/package/kernel/econet-eth/patches' / pname, targets)

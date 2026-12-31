@@ -1,5 +1,16 @@
 # VC220-G3u v2 üzerinde deneysel WHNAT
 
+## RC.7 kararlılık kontrolleri
+
+[20 numaralı yama](../../overlay/package/kernel/econet-eth/patches/20-econet-eth-whnat-ipv6-guard.patch) bir veya iki erişim noktası WHNAT'a bağlıyken `whnat_ipv6` değerini değiştirmeyi `EBUSY` ile reddeder. Aynı değeri yeniden yazabilirsiniz. Normal IPv6 bağlantısı bu ayardan bağımsızdır. Varsayılan değer kapalıdır.
+
+1. LuCI'de **Ağ → Performans** üzerinden WHNAT'ı kapatıp uygulayın.
+2. `cat /sys/class/net/eth0/device/whnat` çıktısının `0` olduğunu doğrulayın. `disable_failed` görülürse değişiklik yapmayın.
+3. IPv6 indirme hızlandırmasını açmak için `echo 1 > /sys/module/econet_eth/parameters/whnat_ipv6`, kapatmak için aynı komutta `0` kullanın. Yazma başarısızsa ayarı kontrol edin. Bu değişiklik yeniden başlatmada sıfırlanır.
+4. Parametreyi okuyarak doğrulayın ve LuCI'de istediğiniz WHNAT bandını yeniden etkinleştirin.
+
+Etkin durumdayken izleyici seçili her bantta köprünün iletim durumunu ve VLAN filtrelemesini yaklaşık 5 saniyede bir denetler. Yaklaşık 30 saniyede bir AP kipi, SQM ve güvenlik duvarını da doğrular. Kapatma başarısızsa servis `error` ve `disable_failed` bildirir. Canlı VC220-G3u v2 RC.7 `dsl` testinde `whnat=phy1-ap0 phy0-ap0` etkinken `echo 1 > whnat_ipv6` başarılı (`rc=0`), `echo 0 > whnat_ipv6` ise `Resource busy` (`EBUSY`) ile reddedildi; WHNAT durdurulunca `1 → 0 → 1` geçişi geçti ve çift bant 0,39 sn'de (`vid=0xe04/0xe05`) 0 düşmeyle yeniden bağlandı; 21,7 dk izlemede `115.261` `whnat_down` ve `100.311` `whnat_down6` paketi 0 düşme, 0 `whnat_fallback` ve 0 `cache_flush_timeout` ile işlendi. Aşağıdaki 5 GHz A/B ve 34/39 dk ölçümleri RC.7 öncesine aittir.
+
 ## MIPS 34Kc sıcak yol optimizasyonu (Yama 17, `whnat_fastpath=1`)
 
 [17 numaralı yama](../../overlay/package/kernel/econet-eth/patches/17-econet-eth-whnat-hotpath-opt.patch), 16 numaralı doğrudan gönderim yolunun MIPS32r2 makine kodu incelemesinde tespit edilen sıcak yol darboğazlarını paket mantığını ve debugfs ABI’sini bozmadan kaldırır (`/sys/kernel/debug/econet_eth_ppe/stats` içinde `whnat_fastpath : 1`):
@@ -14,7 +25,7 @@
 - **[18 numaralı yama](../../overlay/package/kernel/econet-eth/patches/18-econet-eth-tx-batch-vdsl-and-ipv6-whnat.patch):**
   - **QDMA TX tamamlama birleştirme:** `en75_poll_tx_complete()` ardışık aynı halka tamamlamaları için `q->lock_bh` kilidini, `atomic_sub(&q->inflight)` güncellemesini ve BQL hesabını 32 pakete kadar tek kilit penceresinde toplar; `napi_consume_skb()` çağrılarını kilit dışında çalıştırır (Ethernet/VDSL TX ve `whnat_qdma=1` yükleme yoluna doğrudan fayda sağlar).
   - **VDSL2 / PTM VLAN uyumu:** `en75_whnat_wired_input()` DSA/port kontrolünden önce VLAN üst aygıtını (`is_vlan_dev` → `vlan_dev_real_dev`) açarak `eth1.35` (VDSL2 PTM) ve `wan.35` giriş akışlarının PPE portlarına sorunsuz eşlenmesini sağlar.
-  - **İsteğe bağlı IPv6 5-tuple WHNAT indirme (`whnat_ipv6=0`):** Varsayılan kapalı, çalışma zamanında `/sys/module/econet_eth/parameters/whnat_ipv6` üzerinden (`0644`) açılabilir; IPv4 sıcak yoluna ek çağrı eklemeden `whnat_ipv6 : 0|1` ve `whnat_down6` bilgisini debugfs üzerinden raporlar.
+  - **İsteğe bağlı IPv6 5-tuple WHNAT indirme (`whnat_ipv6=0`):** Varsayılan kapalı, RC.7 ile yalnızca WHNAT bağlantıları kapalıyken `/sys/module/econet_eth/parameters/whnat_ipv6` üzerinden (`0644`) açılabilir; IPv4 sıcak yoluna ek çağrı eklemeden `whnat_ipv6 : 0|1` ve `whnat_down6` bilgisini debugfs üzerinden raporlar.
 - **[19 numaralı yama](../../overlay/package/kernel/econet-eth/patches/19-econet-eth-ipv6-whnat-actdp-and-stats.patch):**
   - EN751221 FOE v1 IPv6 5-tuple kaydında (`en75_foe_ipv6`, word 13 / ofset 52) `ipv6.resv[12] = dp + 6` (`act_dp`) alanını yazar (`static_assert` ofset 52 doğrulamalı) ve ayrı per-CPU `whnat_down6` sayacını debugfs/`rpcd`/LuCI'ye ekler. Canlı VC220-G3u v2 üzerinde `whnat_ipv6=1` ile 25.000+ gerçek IPv6 paketi 0 düşme ve tam 5 GHz hat hızıyla (`101,10`–`102,32 Mbit/s`) doğrulandı.
   - Canlı 5 GHz (~102 Mbit/s) `rx_defer` taramasında en iyi denge `rx_defer_irqs=2` / `rx_defer_ns=50000` (50 µs) olarak ölçüldü: toplam CPU `%45,1 → %41,1` (CPU0 `%33,9 → %25,3`, `1.1.1.1` yük altı ping ort. `7 ms`, %0 kayıp); `2/100000` benzer (`%41,7`, ping `6 ms`), `4/200000` ise geri kötüleşti (`%46,7`).

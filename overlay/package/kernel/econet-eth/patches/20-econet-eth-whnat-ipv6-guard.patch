@@ -1,0 +1,80 @@
+Subject: [PATCH] econet-eth: serialize IPv6 WHNAT changes with AP lifetime
+
+Keep the IPv6 parser and any already bound FOE entries in agreement.
+Changing mode requires detaching all APs, which drains the installed
+rules and waits for network readers. Idempotent writes remain valid.
+
+--- a/econet_ppe.c
++++ b/econet_ppe.c
+@@ -41,11 +41,6 @@
+ static unsigned int ppe_bind_rate = 3;
+ module_param(ppe_bind_rate, uint, 0444);
+ MODULE_PARM_DESC(ppe_bind_rate, "PPE akis baglama esigi (pkt/s, varsayilan 3)");
+-
+-/* Deneysel IPv6 WHNAT indirme hizlandirmasi (varsayilan kapali, canli degistirilebilir) */
+-bool en75_whnat_ipv6;
+-module_param_named(whnat_ipv6, en75_whnat_ipv6, bool, 0644);
+-MODULE_PARM_DESC(whnat_ipv6, "EN751221 IPv6 5-tuple WHNAT indirme destegini ac (varsayilan 0)");
+ 
+ /* Eslesmeyen FOE yuvasini yeniden tarama araligi (~500 ms) */
+ #define EN75_PPE_CHECK_INTERVAL		max_t(int, 1, HZ / 2)
+--- a/econet_whnat.c
++++ b/econet_whnat.c
+@@ -21,6 +21,41 @@
+ 
+ #define EN75_GRO_FEATURES (NETIF_F_GRO | NETIF_F_GRO_FRAGLIST)
+ 
++/* One module-wide knob, potentially multiple PPE devices. RTNL covers
++ * every slot change including FOE flush and synchronize_net() on detach.
++ */
++bool en75_whnat_ipv6;
++static unsigned int en75_whnat_active_vifs;
++
++static int en75_set_whnat_ipv6(const char *val, const struct kernel_param *kp)
++{
++	bool enabled;
++	int ret = kstrtobool(val ?: "1", &enabled);
++
++	if (ret)
++		return ret;
++	/* Parameter writes are serialized by the module parameter lock. */
++	if (enabled == READ_ONCE(en75_whnat_ipv6))
++		return 0;
++	if (!rtnl_trylock())
++		return -EBUSY;
++	if (en75_whnat_active_vifs)
++		ret = -EBUSY;
++	else
++		WRITE_ONCE(en75_whnat_ipv6, enabled);
++	rtnl_unlock();
++	return ret;
++}
++
++static const struct kernel_param_ops en75_whnat_ipv6_ops = {
++	.flags = KERNEL_PARAM_OPS_FL_NOARG,
++	.set = en75_set_whnat_ipv6,
++	.get = param_get_bool,
++};
++module_param_cb(whnat_ipv6, &en75_whnat_ipv6_ops, &en75_whnat_ipv6, 0644);
++__MODULE_PARM_TYPE(whnat_ipv6, "bool");
++MODULE_PARM_DESC(whnat_ipv6, "IPv6 WHNAT download (detach all WHNAT APs before changing)");
++
+ static bool en75_whnat_tuple(struct en75_ppe *ppe, const struct iphdr *iph,
+ 			     enum en75_whnat_dir dir)
+ {
+@@ -364,6 +399,7 @@
+ 	if (wifi->upstream)
+ 		nf_unregister_net_hook(&init_net, &wv->hook);
+ 	synchronize_net();
++	en75_whnat_active_vifs--;
+ 	if (wifi->upstream && wv->gro) {
+ 		dev->wanted_features |= wv->gro;
+ 		netdev_update_features(dev);
+@@ -431,6 +467,7 @@
+ 	vid = EN75_WHNAT_VID_BASE | ((u16)wv->seq << 1) | (u16)idx;
+ 	WRITE_ONCE(wv->vid, vid);
+ 	rcu_assign_pointer(wv->vif, dev);
++	en75_whnat_active_vifs++;
+ 	mutex_unlock(&ppe->tc_lock);
+ 	dev_info(ppe->dev, "WHNAT %s slot=%d vid=0x%03x (%s)\n", dev->name,
+ 		 idx, vid, wifi->upstream ? "down/up" : "down only");

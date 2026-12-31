@@ -4,6 +4,7 @@ import argparse
 from datetime import datetime, timezone
 import getpass
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -24,7 +25,8 @@ echo "wan_down $(cat /sys/class/net/wan/carrier_down_count)"
 echo "wan_s $(ubus -t 2 call network.interface.wan status | awk '/"uptime"/{print int($2)}')"
 echo "watchdog $(ubus -t 2 call system watchdog | awk -F'"' '/"status"/{print $4}')"
 awk '/mt7615e|econet_eth-0.0| timer$/{print "irq_"$NF,$2+$3}' /proc/interrupts
-awk '/^(whnat_enabled |whnat_down |whnat_dropped |cache_flush_timeout |active_flows |bind_ok |flow_add |flow_del )/{print $1,$3}' /sys/kernel/debug/econet_eth_ppe/stats
+awk '/^(whnat_enabled |whnat_ipv6 |whnat_down |whnat_down6 |whnat_fallback |whnat_dropped |cache_flush_timeout |active_flows |bind_ok |flow_add |flow_del )/{print $1,$3}' /sys/kernel/debug/econet_eth_ppe/stats
+awk '$1 == "oom_kill" {print $1,$2}' /proc/vmstat
 awk 'NR>1{s+=$3} END{print "txq_5g",s+0}' /sys/kernel/debug/ieee80211/phy1/mt76/xmit-queues
 for n in 0 1; do
     a=phy$n-ap0
@@ -33,6 +35,7 @@ for n in 0 1; do
       /^Station /{c++} /tx bytes:/{b+=$3} /tx retries:/{r+=$3} /tx failed:/{f+=$3}
       END{printf "clients%d %d\ntx_bytes%d %.0f\nretries%d %d\nfailed%d %d\n",n,c,n,b,n,r,n,f}'
 done
+echo vc220_sample_end
 """
 
 # Fixed filters avoid recording customer configuration or unrelated system logs.
@@ -40,18 +43,47 @@ ERRORS = r"""
 for file in /sys/fs/pstore/*; do
     test -f "$file" || continue
     echo "pstore $(basename "$file")"
-    grep -Ei 'QDMA RX refill|call trace|kernel panic|oops:|lockup|rcu.*stall|watchdog|reboot:|WHNAT (phy|off)|ecc:' "$file" | tail -35
+    grep -Ei 'QDMA RX refill|call trace|kernel panic|oops:|lockup|rcu.*stall|watchdog|reboot:|WHNAT (phy|off)|ecc:|out of memory|oom-kill|blocked for more than|econet_ptm: (reset failed|MAC idle timeout)' "$file" | tail -35
 done
 """
-LIVE = r"""dmesg | grep -Ei 'QDMA RX refill|mt7663:|cache flush timeout|WARNING: CPU|soft lockup|hard lockup|rcu.*stall' | tail -8"""
+LIVE = r"""dmesg | grep -Ei 'QDMA RX refill|mt7663:|cache flush timeout|WARNING: CPU|soft lockup|hard lockup|rcu.*stall|out of memory|oom-kill|blocked for more than|econet_ptm: (reset failed|MAC idle timeout)' | tail -8"""
+
+
+class IncompleteSample(EOFError):
+    """A channel closed before the command returned a complete sample."""
 
 
 def read(client, script):
     _, stdout, stderr = client.exec_command(script, timeout=10)
     data = stdout.read().decode("utf-8", "replace")
-    if stdout.channel.recv_exit_status():
+    deadline = time.monotonic() + 5
+    while not stdout.channel.exit_status_ready():
+        if time.monotonic() >= deadline:
+            raise IncompleteSample("SSH çıkış durumu zaman aşımı")
+        time.sleep(0.05)
+    status = stdout.channel.recv_exit_status()
+    if status == -1:
+        raise IncompleteSample("SSH çıkış durumu alınamadı")
+    if status:
         raise RuntimeError("Cihaz veya komut doğrulanamadı")
     return data
+
+
+def parse_sample(data):
+    lines = data.splitlines()
+    if len(lines) < 3 or lines[-1] != "vc220_sample_end" or not lines[0].strip():
+        raise IncompleteSample("Eksik cihaz örneği")
+    try:
+        uptime = float(lines[1])
+    except ValueError as error:
+        raise IncompleteSample("Çalışma süresi okunamadı") from error
+    if not math.isfinite(uptime) or uptime < 0:
+        raise IncompleteSample("Geçersiz çalışma süresi")
+    sample = {"boot": lines[0], "uptime": uptime}
+    for line in lines[2:-1]:
+        key, _, value = line.partition(" ")
+        sample[key] = int(value) if value.isdigit() else value or None
+    return sample
 
 
 def scrub(text):
@@ -84,14 +116,11 @@ def collect(args, password):
                         except Exception:
                             sock.close()
                             raise
-                    boot, uptime, *lines = read(client, SAMPLE).splitlines()
-                    record.update(boot=boot, uptime=float(uptime))
-                    for line in lines:
-                        key, _, value = line.partition(" ")
-                        record[key] = int(value) if value.isdigit() else value or None
+                    record.update(parse_sample(read(client, SAMPLE)))
+                    boot = record["boot"]
                     if boot != previous:
-                        record["event"] = "new_boot" if previous else "start"
                         record["pstore"] = scrub(read(client, ERRORS))
+                        record["event"] = "new_boot" if previous else "start"
                         previous = boot
                     record["warnings"] = scrub(read(client, LIVE))
                 except (paramiko.AuthenticationException, paramiko.BadHostKeyException):

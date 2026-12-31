@@ -4,6 +4,8 @@ Bu dizin isteğe bağlıdır. Ana derleme komutu burada bulunan yamaları uygula
 
 ## Cihaz testi
 
+RC.7 `dsl` imajı bir VC220-G3u v2 üzerinde Slot 1'e ayarlar korunarak (`sysupgrade -f`, 32/32 dosya eşleşti, stok yuva değişmedi) yüklenip doğrulandı: çift VPE (`0-1`), Ethernet `wan.35` PPPoE IPv4+IPv6, `vm.panic_on_oom=0`, Yama 20 `whnat_ipv6` `EBUSY` koruması ve ayrık geçiş, `vc220-whnat-watch`, `ubus`/`LuCI`, 45 sn Ethernet tam yükte IPv4 `97,35 Mbps` (`%6,1` CPU) ve IPv6 `96,68 Mbps` (`%5,4` CPU) PPE HWNAT, 21,7 dk sürekli izlemede `1,83 GB` WAN aktarımı ve `115.261` `whnat_down` / `100.311` `whnat_down6` paketi (0 düşme, 0 OOM, 0 yeniden başlama). `fiber` imajı fiziksel cihaza yüklenmedi; 24–72 saatlik uzun süreli kararlılık ve fiziksel VDSL testleri henüz tamamlanmadı. Aşağıdaki 5 GHz ölçümleri RC.7 öncesine aittir.
+
 Bir VC220-G3u v2 üzerinde Slot 1'de önce `fiber`, ardından `dsl` profili denendi. İkisi de Linux 6.18.39 ile açıldı. Linux iki VPE'yi çevrimiçi gösterdi. Ethernet üzerinden PPPoE, DNS ve HTTPS erişimi doğrulandı. İki Wi-Fi erişim noktası etkinleşti. Stok yuvanın özeti değişmedi.
 
 İlk DSL profilinde Ethernet kullanırken de `ecnt_dmt_612` ve `econet_ptm` yükleniyor, `kick 0` sonrasında DMT kesmeleri sürüyordu. Otomatik modül yükleme kayıtları kaldırılıp ağ ayarını denetleyen servis kurulduktan sonra aynı cihaz yeniden başlatıldı. Ethernet WAN ile PPPoE tekrar bağlandı, iki modül diskte kaldı ve `dmt20` kesmesi kayboldu. DSL istatistik arabirimi bu durumda `Down` bildiriyor. Bu değişiklik çalışan imajın yazılabilir katmanı üzerinde denendi.
@@ -115,11 +117,13 @@ bash deneysel/dual-vpe/derle.sh dsl
 bash deneysel/dual-vpe/derle.sh fiber
 ```
 
-16 numaralı yamayla derlenen profil `cikti/rc6-direct/dsl/` veya `cikti/rc6-direct/fiber/` dizinine paketlenir. Önceki `cikti/rc6-qdma/` ve `cikti/rc6-reload/` çıktıları korunur. `initramfs-kernel.bin` RAM için çekirdek çıktısıdır. Bu cihazın önyükleyicisiyle yüklenebilirliği doğrulanmadı. `sysupgrade.bin` ayrı bir yükseltme imajıdır. Deneme betikleri cihaza bağlanmaz ve flash'a yazmaz.
+RC.7 profilleri `cikti/rc7-stability/dsl/` ve `cikti/rc7-stability/fiber/` dizinlerine paketlenir. Her dizindeki `SHA256SUMS` hem imajları hem derleme bilgilerini kapsar. RC.6 çıktıları korunur. `initramfs-kernel.bin` RAM için çekirdek çıktısıdır. Bu cihazın önyükleyicisiyle yüklenebilirliği doğrulanmadı. `sysupgrade.bin` ayrı bir yükseltme imajıdır. Deneme betikleri cihaza bağlanmaz ve flash'a yazmaz.
 
 QDMA alım halkasında işlenen son paket ile donanıma geri verilen son tampon ayrı ayrı izlenir. `tests/test_qdma_refill.sh` paketleme sırasında hazırlanmış sürücü kaynaklarının bir kopyasında eski ve yeni davranışı karşılaştırır. Ayrıca imajdaki `econet-eth.ko` içinde uyarı metni aranır. Çalışan cihazda `QDMA RX refill deferred` görülmesi, alım halkasının o anda yeni tampon beklediğini gösterir.
 
 DSL profilinde `ecnt_dmt_wrapper.c` dengeli iç içe spinlock (`depth`) ve `AdslTaskProc_thread` CPU0 sabitlemesi (`kthread_bind`) doğrudan overlay içinde tutulur; `ecnt_dsl.init` `stop()` sırasında PTM reset hattını `0` (reset hold) konumuna alır. `paketle.sh` ve `verify_build.py` bu ikili işaretleri, `test_lock.py` ve `test_dsl_boot.sh` ile birlikte her DSL paketlemesinde doğrular.
+
+RC.7 DSL profilinde `/proc/ecnt_ptm/status` içindeki `last_reset_error` son PTM sıfırlama işleminin sonucudur. Başarıda sıfır, MAC boşalmadığında `-ETIMEDOUT`, saat veya sıfırlama durumu doğrulanamadığında `-EIO` karşılığı negatif sayı görünür. Durum okuması, sıfırlama sırasında MAC yazmaçlarına erişmez.
 
 ### Kesinti sırasında PC'ye kayıt
 
@@ -130,6 +134,8 @@ py -3.10 deneysel/dual-vpe/kararlilik-izle.py vc220-izleme.jsonl
 ```
 
 Windows'ta birden fazla ağ bağlantısı varsa `Get-NetIPAddress -AddressFamily IPv4` çıktısındaki ilgili IP ve arabirim numarası `--source` ve `--if-index` ile seçilebilir. Yalnızca telefondan yapılan ölçüm, telefonun ağ değiştirmesi ile cihaz kilitlenmesini her zaman ayırt edemez. Ethernet üzerinden gözlem bu belirsizliği azaltır.
+
+RC.7 izleyicisi eksik örneği, geçersiz çalışma süresini veya gelmeyen SSH çıkış durumunu `IncompleteSample` olarak kaydeder ve sonraki turda tekrar bağlanır. Cihaz modeli, sunucu anahtarı veya kullanıcı doğrulaması başarısız olursa durur. `oom_kill`, `whnat_fallback`, `whnat_ipv6` ve `whnat_down6` sayaç ve durumlarını da toplar.
 
 Bağlantı sorunu `error` satırı üretir. Erişim döndüğünde farklı açılış kimliği görülürse betik `new_boot` kaydına filtrelenmiş pstore satırlarını ekler. `start` kaydındaki pstore verisi ölçümden önceki açılışa aittir. Kimlik değişimi yeniden başlamayı gösterir, sebebi ayrıca incelenmelidir.
 

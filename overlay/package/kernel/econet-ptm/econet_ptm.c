@@ -79,6 +79,7 @@ struct econet_ptm_ctx {
 	void __iomem *fe_base;
 	struct proc_dir_entry *proc_dir;
 	struct mutex hw_lock;
+	int last_reset_error;
 	struct sk_buff_head l2_txq;
 	struct work_struct l2_work;
 	struct work_struct link_work;
@@ -165,17 +166,19 @@ static void econet_tpstc_txrx_reset(struct econet_ptm_ctx *ctx)
 	}
 }
 
-static void econet_ptm_reset_hold(struct econet_ptm_ctx *ctx)
+static int econet_ptm_reset_hold(struct econet_ptm_ctx *ctx)
 {
 	u32 mac_st = 0, rst;
 	int tries;
 
 	econet_ptm_ensure_clk(ctx);
+	if (!(readl(ctx->scu_base + SCU_PTM_CLK_OFF) & 0x20U))
+		return -EIO;
 	rst = readl(ctx->scu_base + SCU_RSTCTRL1_OFF);
 	if (rst & 0x20U) {
 		/* Zaten reset basiliysa PTM MMIO'ya dokunmadan yalnizca TPSTC sifirla */
 		econet_tpstc_txrx_reset(ctx);
-		return;
+		return 0;
 	}
 
 	udelay(2000);
@@ -188,16 +191,19 @@ static void econet_ptm_reset_hold(struct econet_ptm_ctx *ctx)
 	if ((mac_st & 0xcU) == 0xcU) {
 		rst = readl(ctx->scu_base + SCU_RSTCTRL1_OFF);
 		writel(rst | 0x20U, ctx->scu_base + SCU_RSTCTRL1_OFF);
+		if (!(readl(ctx->scu_base + SCU_RSTCTRL1_OFF) & 0x20U))
+			return -EIO;
 		/* Reset basiliyken ptm_base (0x1fb62xxx) adresine erisilmez! */
 		econet_tpstc_txrx_reset(ctx);
 		pr_debug("econet_ptm: PTM reset hold\n");
 	} else {
-		pr_warn("econet_ptm: PTM MAC idle değil (0x%08x), hold atlandı\n",
-			mac_st);
+		pr_warn_ratelimited("econet_ptm: MAC idle timeout (0x%08x)\n", mac_st);
+		return -ETIMEDOUT;
 	}
+	return 0;
 }
 
-static void econet_ptm_reset_release(struct econet_ptm_ctx *ctx)
+static int econet_ptm_reset_release(struct econet_ptm_ctx *ctx)
 {
 	u32 rst, ctrl;
 
@@ -205,9 +211,12 @@ static void econet_ptm_reset_release(struct econet_ptm_ctx *ctx)
 	rst = readl(ctx->scu_base + SCU_RSTCTRL1_OFF);
 	writel(rst & ~0x20U, ctx->scu_base + SCU_RSTCTRL1_OFF);
 	udelay(1000);
+	if (!econet_ptm_mmio_ready(ctx))
+		return -EIO;
 	ctrl = readl(ctx->ptm_base + PTM_MAC_CTRL_OFF);
 	writel(ctrl & ~0x20000U, ctx->ptm_base + PTM_MAC_CTRL_OFF);
 	pr_debug("econet_ptm: PTM reset release\n");
+	return 0;
 }
 
 static void econet_ptm_hw_stop(struct econet_ptm_ctx *ctx)
@@ -224,18 +233,19 @@ static void econet_ptm_hw_stop(struct econet_ptm_ctx *ctx)
 	writel(ctrl, ctx->ptm_base + PTM_MAC_CTRL_OFF);
 }
 
-static void econet_ptm_hw_start(struct econet_ptm_ctx *ctx)
+static int econet_ptm_hw_start(struct econet_ptm_ctx *ctx)
 {
 	u32 ctrl;
 
 	if (!econet_ptm_mmio_ready(ctx))
-		return;
+		return -EIO;
 
 	ctrl = readl(ctx->ptm_base + PTM_MAC_CTRL_OFF);
 	ctrl |= 0x100U;		/* PTM RX (bit8) aç */
 	writel(ctrl, ctx->ptm_base + PTM_MAC_CTRL_OFF);
 	ctrl |= 0x1U;		/* PTM TX (bit0) aç */
 	writel(ctrl, ctx->ptm_base + PTM_MAC_CTRL_OFF);
+	return 0;
 }
 
 /*
@@ -243,19 +253,26 @@ static void econet_ptm_hw_start(struct econet_ptm_ctx *ctx)
  * Showtime (event=1) sonrasi TPSTC PTM modundayken (tx&0xf==2 && rx&0xf==2)
  * PTM MAC + TPSTC eszamanli sifirlanir ve TX/RX etkinlestirilir.
  */
-static void econet_ptm_do_reset_sequence(struct econet_ptm_ctx *ctx, bool start)
+static int econet_ptm_do_reset_sequence(struct econet_ptm_ctx *ctx, bool start)
 {
 	u32 tx_ctrl, rx_ctrl;
+	int err;
 
 	mutex_lock(&ctx->hw_lock);
 	econet_ptm_hw_stop(ctx);
 	econet_ptm_set_mac_mux(ctx);
-	econet_ptm_reset_hold(ctx);
+	err = econet_ptm_reset_hold(ctx);
+	if (err)
+		goto out;
 
 	if (start) {
-		econet_ptm_reset_release(ctx);
+		err = econet_ptm_reset_release(ctx);
+		if (err)
+			goto out;
 		ecnt_dmt_set_no_dummy_rw(1);
-		econet_ptm_hw_start(ctx);
+		err = econet_ptm_hw_start(ctx);
+		if (err)
+			goto out;
 		tx_ctrl = readl(ctx->tpstc_base + TPSTC_TX_CTRL_OFF);
 		rx_ctrl = readl(ctx->tpstc_base + TPSTC_RX_CTRL_OFF);
 		pr_info("econet_ptm: Showtime/reset tamamlandi (tpstc_tx=0x%08x, tpstc_rx=0x%08x, ptm_ctrl=0x%08x)\n",
@@ -264,7 +281,13 @@ static void econet_ptm_do_reset_sequence(struct econet_ptm_ctx *ctx, bool start)
 	} else {
 		pr_info("econet_ptm: link-down PTM durduruldu (reset hold)\n");
 	}
+out:
+	ctx->last_reset_error = err;
 	mutex_unlock(&ctx->hw_lock);
+	if (err)
+		pr_err_ratelimited("econet_ptm: reset failed (start=%d err=%d)\n",
+				   start, err);
+	return err;
 }
 
 static void econet_ptm_link_work_fn(struct work_struct *work)
@@ -363,26 +386,41 @@ static int econet_ptm_status_show(struct seq_file *m, void *v)
 {
 	struct econet_ptm_ctx *ctx = g_ptm;
 	struct net_device *ndev = econet_ptm_resolve_wan_dev();
-	u32 rst, val;
+	u32 rst, clk, mac_status = 0, mac_ctrl = 0;
+	u32 counters[ARRAY_SIZE(ecnt_ptm_cnt_offs)];
+	bool ready;
+	int last_reset_error;
 	size_t i;
 	int nz = 0;
 
 	seq_printf(m, "active: %d\n", ctx && ctx->active ? 1 : 0);
 	if (ctx) {
+		/* Link changes and /proc reset share this lock. Snapshot the
+		 * MAC once so a reset cannot land between readiness and MMIO.
+		 */
+		mutex_lock(&ctx->hw_lock);
+		last_reset_error = ctx->last_reset_error;
 		rst = readl(ctx->scu_base + SCU_RSTCTRL1_OFF);
+		clk = readl(ctx->scu_base + SCU_PTM_CLK_OFF);
+		ready = (clk & 0x20U) && !(rst & 0x20U);
+		if (ready) {
+			mac_status = readl(ctx->ptm_base + PTM_MAC_STATUS_OFF);
+			mac_ctrl = readl(ctx->ptm_base + PTM_MAC_CTRL_OFF);
+			for (i = 0; i < ARRAY_SIZE(ecnt_ptm_cnt_offs); i++)
+				counters[i] = readl(ctx->ptm_base + ecnt_ptm_cnt_offs[i]);
+		}
+		mutex_unlock(&ctx->hw_lock);
+		seq_printf(m, "last_reset_error: %d\n", last_reset_error);
 		seq_printf(m, "scu_wan_mux    (0x1fb00070): 0x%08x\n",
 			   readl(ctx->scu_base + SCU_WAN_CONF_OFF));
 		seq_printf(m, "scu_chip_feat  (0x1fb0008c): 0x%08x\n",
 			   readl(ctx->scu_base + SCU_CHIP_FEAT_OFF));
 		seq_printf(m, "scu_rstctrl1   (0x1fb00834): 0x%08x\n", rst);
-		seq_printf(m, "scu_ptm_clk    (0x1fb0092c): 0x%08x\n",
-			   readl(ctx->scu_base + SCU_PTM_CLK_OFF));
+		seq_printf(m, "scu_ptm_clk    (0x1fb0092c): 0x%08x\n", clk);
 
-		if (econet_ptm_mmio_ready(ctx)) {
-			seq_printf(m, "ptm_mac_status (0x1fb62000): 0x%08x\n",
-				   readl(ctx->ptm_base + PTM_MAC_STATUS_OFF));
-			seq_printf(m, "ptm_mac_ctrl   (0x1fb62004): 0x%08x\n",
-				   readl(ctx->ptm_base + PTM_MAC_CTRL_OFF));
+		if (ready) {
+			seq_printf(m, "ptm_mac_status (0x1fb62000): 0x%08x\n", mac_status);
+			seq_printf(m, "ptm_mac_ctrl   (0x1fb62004): 0x%08x\n", mac_ctrl);
 		} else {
 			seq_puts(m, "ptm_mac: (clock gated or in reset)\n");
 		}
@@ -429,13 +467,12 @@ static int econet_ptm_status_show(struct seq_file *m, void *v)
 				   readl(ctx->fe_base + 0x1570));
 		}
 
-		if (econet_ptm_mmio_ready(ctx)) {
+		if (ready) {
 			seq_puts(m, "ptm_counters_nz:");
 			for (i = 0; i < ARRAY_SIZE(ecnt_ptm_cnt_offs); i++) {
 				u16 off = ecnt_ptm_cnt_offs[i];
-				val = readl(ctx->ptm_base + off);
-				if (val) {
-					seq_printf(m, " +0x%03x=0x%08x", off, val);
+				if (counters[i]) {
+					seq_printf(m, " +0x%03x=0x%08x", off, counters[i]);
 					nz++;
 				}
 			}
@@ -470,6 +507,7 @@ static ssize_t econet_ptm_reset_write(struct file *file, const char __user *buf,
 {
 	struct econet_ptm_ctx *ctx = g_ptm;
 	char kbuf[8];
+	int err;
 
 	if (!ctx || count == 0 || count >= sizeof(kbuf))
 		return -EINVAL;
@@ -477,11 +515,12 @@ static ssize_t econet_ptm_reset_write(struct file *file, const char __user *buf,
 		return -EFAULT;
 	kbuf[count] = '\0';
 
-	if (kbuf[0] == '1') {
-		econet_ptm_do_reset_sequence(ctx, true);
-	} else if (kbuf[0] == '0') {
-		econet_ptm_do_reset_sequence(ctx, false);
-	}
+	if ((kbuf[0] != '0' && kbuf[0] != '1') ||
+	    (count != 1 && (count != 2 || kbuf[1] != '\n')))
+		return -EINVAL;
+	err = econet_ptm_do_reset_sequence(ctx, kbuf[0] == '1');
+	if (err)
+		return err;
 	return count;
 }
 
@@ -525,7 +564,9 @@ static int __init econet_ptm_init(void)
 	atomic_set(&ctx->pending_event, -1);
 	INIT_WORK(&ctx->link_work, econet_ptm_link_work_fn);
 
-	econet_ptm_do_reset_sequence(ctx, true);
+	err = econet_ptm_do_reset_sequence(ctx, true);
+	if (err)
+		goto err_unmap_all;
 
 	{
 		struct net_device *ndev = econet_ptm_resolve_wan_dev();

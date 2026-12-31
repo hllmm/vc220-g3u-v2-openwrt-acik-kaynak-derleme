@@ -88,6 +88,10 @@ def cpio_files(buf, check_modes=False):
         name = buf[pos:pos+n-1].decode().removeprefix('./')
         if name == 'TRAILER!!!':
             return files
+        if check_modes and name in ('etc/vc220-release', 'etc/sysctl.d/99-vc220.conf',
+                                    'etc/init.d/vc220-whnat', 'usr/libexec/vc220-whnat-watch'):
+            header = pos - 110
+            assert int(buf[header+22:header+38], 16) == 0, f'RAM: expected root:root for {name}'
         if check_modes and name.split('/')[0] in ('etc', 'sbin', 'usr', 'www'):
             if stat.S_ISREG(mode) or stat.S_ISDIR(mode):
                 assert not mode & stat.S_IWOTH, f'RAM: world-writable {name}'
@@ -159,7 +163,7 @@ with tempfile.TemporaryDirectory() as temp:
     rc3 = (ow/'package/kernel/econet-eth/patches/10-econet-eth-bql.patch').is_file()
     if rc3:
         assert whnat
-        listing = extract('-ll').decode().splitlines()
+        listing = extract('-lln').decode().splitlines()
         for line in listing:
             if re.search(r'\bsquashfs-root/(etc|sbin|usr|www)(/|$)', line) and line[0] in 'd-':
                 assert line[8] != 'w', f'SquashFS: world-writable {line}'
@@ -181,6 +185,9 @@ with tempfile.TemporaryDirectory() as temp:
     rc6 = (ow/'package/kernel/econet-eth/patches/12-econet-eth-rc6-rcu-whnat-and-napi-defer.patch').is_file()
     rc6_dual = (ow/'package/kernel/econet-eth/patches/13-econet-eth-rc6-dual-band-whnat.patch').is_file()
     rc6_reload = (ow/'package/kernel/mt76/patches/908-mt7663-keep-confirmed-control-channel-on-late-update.patch').is_file()
+    rc7 = (ow/'package/kernel/econet-eth/patches/20-econet-eth-whnat-ipv6-guard.patch').is_file()
+    if rc7:
+        assert rc4 and rc6_dual and rc6_reload
     if rc4:
         assert rc3
         init = 'etc/init.d/vc220-whnat'
@@ -199,10 +206,23 @@ with tempfile.TemporaryDirectory() as temp:
             exec_files.update([hotplug, tuning])
         if (base/'etc/sysctl.d/99-vc220.conf').is_file():
             performance.append('etc/sysctl.d/99-vc220.conf')
+        if rc7:
+            performance.append('etc/vc220-release')
+            assert extract('-cat', 'etc/vc220-release').strip() == b'v0.1.0-rc.7'
+            sysctl = extract('-cat', 'etc/sysctl.d/99-vc220.conf')
+            configs = sorted(p for p in files if p.startswith('etc/sysctl.d/') and p.endswith('.conf'))
+            if 'etc/sysctl.conf' in files:
+                configs.append('etc/sysctl.conf')
+            settings = b'\n'.join(extract('-cat', p) for p in configs)
+            assert re.findall(rb'(?m)^\s*vm[./]panic_on_oom\s*=\s*(\d+)', settings) == [b'0']
+            assert b'kernel.panic=5' in sysctl.splitlines()
+            assert b'kernel.panic_on_oops=1' in sysctl.splitlines()
+            print('RC.7 release marker, OOM recovery and panic policy OK')
         for name in performance:
             assert name in files and extract('-cat', name) == (base/name).read_bytes(), name
             mode = '-rwxr-xr-x' if name in exec_files else '-rw-r--r--'
-            assert any(line.startswith(mode) and line.endswith('/'+name) for line in listing), name
+            assert any(line.startswith(mode) and line.endswith('/'+name)
+                       and line.split()[1] == '0/0' for line in listing), name
         links = ('etc/rc.d/S99vc220-whnat', 'etc/rc.d/K10vc220-whnat')
         for name in links:
             assert any(line.endswith('/'+name+' -> ../init.d/vc220-whnat') for line in listing), name
@@ -248,6 +268,10 @@ with tempfile.TemporaryDirectory() as temp:
         if (ow/'package/kernel/econet-eth/patches/19-econet-eth-ipv6-whnat-actdp-and-stats.patch').is_file():
             assert b'whnat_down6    : %llu' in ethernet
             print('Patch 19 IPv6 WHNAT act_dp (offset 52) & whnat_down6 marker OK')
+        if rc7:
+            for symbol in ('rtnl_trylock', 'kstrtobool'):
+                assert re.search(r'\bR_MIPS_26\s+\w+\s+' + symbol + r'\b', reloc), symbol
+            print('RC.7 WHNAT IPv6 parameter guard OK')
         if (ow/'package/kernel/mt76/patches/909-mt76-mips-dma-fastpath-and-tx-cleanup-batch.patch').is_file():
             mt76_ko = extract('-cat', 'lib/modules/6.18.39/mt76.ko')
             mt76_path = Path(temp) / 'mt76.ko'
@@ -304,6 +328,10 @@ with tempfile.TemporaryDirectory() as temp:
     if not opts.fiber:
         dmt_mod = extract('-cat', 'lib/modules/6.18.39/ecnt_dmt_612.ko')
         ptm_mod = extract('-cat', 'lib/modules/6.18.39/econet_ptm.ko')
+        if rc7:
+            for marker in (b'econet_ptm: MAC idle timeout', b'econet_ptm: reset failed', b'last_reset_error:'):
+                assert marker in ptm_mod, marker
+            print('RC.7 PTM reset failure diagnostics OK')
         assert b'spinlock reentrancy' not in dmt_mod, 'ecnt_dmt_612.ko built without balanced dsl-lock fix'
         dmt_path = Path(temp) / 'ecnt_dmt_612.ko'
         dmt_path.write_bytes(dmt_mod)

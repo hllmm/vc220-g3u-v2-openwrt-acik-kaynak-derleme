@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Exercise the read-only collector with scripted SSH replies, without a router."""
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / 'deneysel/dual-vpe/kararlilik-izle.py'
+SAMPLE = "boot-a\n20.25\nwhnat_down6 102\noom_kill 1\nvc220_sample_end\n"
+
+
+def reply(data='', status=0, ready=True):
+    stdout = Mock()
+    stdout.read.return_value = data.encode()
+    stdout.channel.exit_status_ready.return_value = ready
+    stdout.channel.recv_exit_status.return_value = status
+    return None, stdout, None
+
+
+class MonitorTests(unittest.TestCase):
+    def setUp(self):
+        self.ssh = Mock()
+        self.ssh.SSHException = type('SSHException', (Exception,), {})
+        for name in ('AuthenticationException', 'BadHostKeyException'):
+            setattr(self.ssh, name, type(name, (self.ssh.SSHException,), {}))
+        with patch.dict(sys.modules, paramiko=self.ssh):
+            self.monitor = runpy.run_path(str(SCRIPT))
+        self.clock = Mock()
+        self.elapsed = 0
+        self.clock.monotonic.side_effect = lambda: self.elapsed
+        self.clock.sleep.side_effect = self.advance
+        self.monitor['collect'].__globals__.update(socket=Mock(), time=self.clock)
+        self.client = self.ssh.SSHClient.return_value
+
+    def advance(self, delay):
+        self.elapsed += delay
+
+    def capture(self, replies, seconds):
+        self.client.exec_command.side_effect = replies
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            args = SimpleNamespace(output=Path(tmp)/'sample.jsonl', seconds=seconds,
+                                   interval=1, host='offline', if_index=None, source=None)
+            self.monitor['collect'](args, '')
+            return [json.loads(s) for s in args.output.read_text(encoding='utf8').splitlines()]
+
+    def test_reconnect_and_record_boot_once(self):
+        boot_b = SAMPLE.replace('boot-a', 'boot-b')
+        rows = self.capture([
+            reply(SAMPLE), reply(), reply(),
+            reply('boot-a\n20.5\n'), reply(SAMPLE, -1), TimeoutError(),
+            reply(boot_b), reply(status=-1),
+            reply(boot_b), reply('oops: a1:22:33:44:55:f6'), reply(),
+            reply(boot_b), reply('warning 11:22:33:44:55:66'),
+        ], 7)
+        self.assertEqual([r.get('event') for r in rows],
+                         ['start', None, None, None, None, 'new_boot', None])
+        self.assertEqual([r.get('error') for r in rows[1:5]],
+                         ['IncompleteSample', 'IncompleteSample', 'TimeoutError', 'IncompleteSample'])
+        self.assertNotIn('boot', rows[1])
+        self.assertEqual(rows[5]['pstore'], 'oops: [station]')
+        self.assertEqual(rows[6]['warnings'], 'warning [station]')
+        self.assertEqual(rows[6]['whnat_down6'], 102)
+        self.assertEqual(rows[6]['oom_kill'], 1)
+        self.assertEqual(self.ssh.SSHClient.call_count, 5)
+        self.assertEqual(self.client.close.call_count, 5)
+
+    def test_bad_sample(self):
+        for bad in ('', '\n20\nvc220_sample_end\n', 'boot-a\n', 'boot-a\n20\nwhnat_down 2\n',
+                    *(SAMPLE.replace('20.25', value) for value in ('', 'bad', 'NaN', 'inf', '-1'))):
+            with self.subTest(data=bad), self.assertRaises(self.monitor['IncompleteSample']):
+                self.monitor['parse_sample'](bad)
+
+    def test_counter_filters(self):
+        for path, data, expected in (
+            ('/sys/kernel/debug/econet_eth_ppe/stats',
+             'whnat_ipv6     : 1\nwhnat_down6    : 32\nwhnat_fallback : 4\nother : 9\n',
+             'whnat_ipv6 1\nwhnat_down6 32\nwhnat_fallback 4\n'),
+            ('/proc/vmstat', 'oom_kill 2\npgfree 123\n', 'oom_kill 2\n'),
+        ):
+            line = next(s for s in self.monitor['SAMPLE'].splitlines() if s.endswith(path))
+            output = subprocess.check_output(['sh', '-c', line.removesuffix(path)],
+                                             text=True, input=data)
+            self.assertEqual(output, expected)
+
+    def test_missing_exit_status_has_deadline(self):
+        result = reply(SAMPLE, ready=False)
+        rows = self.capture([result, reply(SAMPLE), reply(), reply()], 7)
+        self.assertEqual(rows[0]['error'], 'IncompleteSample')
+        self.assertEqual(rows[1]['event'], 'start')
+        result[1].channel.recv_exit_status.assert_not_called()
+
+    def test_wrong_device_is_fatal(self):
+        with self.assertRaises(RuntimeError):
+            self.capture([reply(status=2)], 3)
+        self.client.close.assert_called_once()
+
+    def test_identity_errors_are_fatal(self):
+        for error in (self.ssh.AuthenticationException(), self.ssh.BadHostKeyException(),
+                      self.ssh.SSHException('missing from known_hosts')):
+            self.client.connect.side_effect = error
+            with self.subTest(error=error), self.assertRaises(type(error)):
+                self.capture([], 3)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -2,12 +2,16 @@
 """Run the VC220 board defaults and OpenWrt Wi-Fi generator with mock radios."""
 from pathlib import Path
 import json
+import os
 import subprocess
 import sys
+import unittest
 
 if not __debug__:
     sys.exit("Run without -O to enable checks")
-tree = Path(sys.argv[1]).resolve()
+if __name__ != '__main__' and not os.getenv('OWRT_DIR'):
+    raise unittest.SkipTest('Set OWRT_DIR to a built OpenWrt tree for country tests')
+tree = Path(sys.argv[1] if __name__ == '__main__' else os.environ['OWRT_DIR']).resolve()
 base = tree / 'target/linux/econet/base-files'
 network = (base / 'etc/board.d/02_network').read_text()
 defaults = (tree / 'package/base-files/files/lib/functions/uci-defaults.sh').read_text()

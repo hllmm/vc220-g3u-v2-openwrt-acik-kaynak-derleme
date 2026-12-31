@@ -2,6 +2,12 @@ diff --git a/package/kernel/econet-eth/Makefile b/package/kernel/econet-eth/Make
 index 356d006..b68bb70 100644
 --- a/package/kernel/econet-eth/Makefile
 +++ b/package/kernel/econet-eth/Makefile
+@@ -3,4 +3,4 @@
+ PKG_NAME:=econet-eth
+-PKG_RELEASE:=1
++PKG_RELEASE:=2
+
+ PKG_SOURCE_PROTO:=git
 @@ -18,6 +18,7 @@ define KernelPackage/econet-eth
    DEPENDS:=@TARGET_econet
    FILES:=$(PKG_BUILD_DIR)/econet-eth.ko
@@ -528,7 +534,7 @@ diff --git a/target/linux/econet/en751221/config-6.18 b/target/linux/econet/en75
 index ae5449d..c8fd3cf 100644
 --- a/target/linux/econet/en751221/config-6.18
 +++ b/target/linux/econet/en751221/config-6.18
-@@ -82,7 +82,24 @@ CONFIG_HAS_DMA=y
+@@ -82,7 +82,25 @@ CONFIG_HAS_DMA=y
  CONFIG_HAS_IOMEM=y
  CONFIG_HAS_IOPORT=y
  CONFIG_HAS_IOPORT_MAP=y
@@ -555,7 +561,7 @@ index ae5449d..c8fd3cf 100644
  CONFIG_INITRAMFS_SOURCE=""
  CONFIG_IRQCHIP=y
  CONFIG_IRQ_DOMAIN=y
-@@ -123,7 +140,22 @@ CONFIG_NEED_SRCU_NMI_SAFE=y
+@@ -123,7 +141,22 @@ CONFIG_NEED_SRCU_NMI_SAFE=y
  CONFIG_NET_EGRESS=y
  CONFIG_NET_FLOW_LIMIT=y
  CONFIG_NET_INGRESS=y

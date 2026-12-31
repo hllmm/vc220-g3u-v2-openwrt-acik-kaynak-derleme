@@ -94,7 +94,7 @@ cp -af "$ROOT_DIR/overlay/." "$OWRT_DIR/"
 # otherwise propagate to /sbin and the boot scripts in both root filesystems.
 base="$OWRT_DIR/target/linux/econet/base-files"
 find "$base" -type d -exec chmod 0755 {} +
-chmod 0644 "$base/etc/sysctl.d/99-vc220.conf"
+chmod 0644 "$base/etc/sysctl.d/99-vc220.conf" "$base/etc/vc220-release"
 
 # Windows üzerinden kopyalanmış olabilecek metin betiklerinde çalıştırma ve LF izinlerini garantiye al
 for f in \

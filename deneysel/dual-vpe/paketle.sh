@@ -71,6 +71,20 @@ if [[ -f "$tree/package/kernel/econet-eth/patches/17-econet-eth-whnat-hotpath-op
     out="$root/cikti/rc6-fastpath/$variant"
     name="vc220-g3u-v2-rc6-fastpath-$variant"
 fi
+if [[ -f "$tree/package/kernel/econet-eth/patches/20-econet-eth-whnat-ipv6-guard.patch" ]]; then
+    out="$root/cikti/rc7-stability/$variant"
+    name="vc220-g3u-v2-v0.1.0-rc.7-dual-vpe-$variant"
+    for f in etc/vc220-release etc/sysctl.d/99-vc220.conf; do
+        cmp "$root/overlay/target/linux/econet/base-files/$f" "$tree/target/linux/econet/base-files/$f"
+    done
+    python3 -B "$root/tests/test_monitor.py"
+    if [[ $variant == dsl ]]; then
+        for f in Makefile econet_ptm.c; do
+            cmp "$root/overlay/package/kernel/econet-ptm/$f" "$tree/package/kernel/econet-ptm/$f"
+        done
+        python3 -B "$root/tests/test_ptm_reset.py"
+    fi
+fi
 if [[ $variant == dsl ]]; then
     cmp "$root/overlay/package/kernel/ecnt-dmt-612/ecnt_dmt_wrapper.c" \
         "$tree/package/kernel/ecnt-dmt-612/ecnt_dmt_wrapper.c"

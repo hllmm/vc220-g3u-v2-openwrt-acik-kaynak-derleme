@@ -58,12 +58,19 @@ for pname in (
     '17-econet-eth-whnat-hotpath-opt.patch',
     '18-econet-eth-tx-batch-vdsl-and-ipv6-whnat.patch',
     '19-econet-eth-ipv6-whnat-actdp-and-stats.patch',
+    '20-econet-eth-whnat-ipv6-guard.patch',
 ):
     sub = extract_whnat_patch(root / 'overlay/package/kernel/econet-eth/patches' / pname)
     if sub.strip():
         subprocess.run(['patch', '-p1', '--batch', '--fuzz=0'], cwd=src, input=sub, text=True, check=True)
 
 text = (src / 'econet_whnat.c').read_text(encoding='utf-8')
+guard = text[text.index('bool en75_whnat_ipv6;'):text.index('static const struct kernel_param_ops en75_whnat_ipv6_ops')]
+assert text.count('en75_whnat_active_vifs++;') == 1
+assert text.count('en75_whnat_active_vifs--;') == 1
+assert 'synchronize_net();\n\ten75_whnat_active_vifs--;' in text
+assert 'rcu_assign_pointer(wv->vif, dev);\n\ten75_whnat_active_vifs++;' in text
+(work / 'guard.h').write_text(guard)
 s = text.index('static bool en75_whnat_tuple(')
 e = text.index('/* All changes run under RTNL')
 v = text.index('static int en75_whnat_validate_dev(')
@@ -141,8 +148,23 @@ struct nf_hook_state;
 #define EN75_FOE_PKT_IPV6_5T_ROUTE 5U
 #define EN75_FOE_IB1_UDP (1U << 30)
 #define FIELD_PREP(m,x) (((u32)(x) << __builtin_ctz(m)) & (m))
-static bool test_whnat_ipv6;
-static inline bool en75_whnat_ipv6_enabled(void) { return test_whnat_ipv6; }
+struct kernel_param;
+static int rtnl_busy, rtnl_held;
+static int rtnl_trylock(void) {
+    assert(!rtnl_held);
+    if (rtnl_busy) return 0;
+    return rtnl_held = 1;
+}
+static void rtnl_unlock(void) { assert(rtnl_held); rtnl_held = 0; }
+static int kstrtobool(const char *val, bool *enabled) {
+    if (strcmp(val, "1") && strcmp(val, "0")) return -EINVAL;
+    *enabled = val[0] == '1';
+    return 0;
+}
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x) = (v))
+#include "guard.h"
+static inline bool en75_whnat_ipv6_enabled(void) { return en75_whnat_ipv6; }
 #define EN75_WHNAT_ETYPE 0x5678
 #define EN75_WHNAT_VID_BASE 0xe00
 #define EN75_PPE_CRSN_HIT_BIND_FORCE_CPU 0x16
@@ -155,7 +177,6 @@ static inline bool en75_whnat_ipv6_enabled(void) { return test_whnat_ipv6; }
 #define NF_STOLEN 2
 #define CHECKSUM_NONE 0
 #define CHECKSUM_PARTIAL 3
-#define READ_ONCE(x) (x)
 #define IS_ALIGNED(n,a) (!((n) % (a)))
 #define skb_headlen(s) ((s)->len)
 #define skb_is_redirected(s) ((s)->redirected)
@@ -389,9 +410,13 @@ int main(void)
     put_unaligned_be16(443, v6dl + 14 + 40);
     put_unaligned_be16(54321, v6dl + 14 + 42);
     struct sk_buff sv6 = { .data = v6dl, .len = 14 + 40 + 4 };
-    test_whnat_ipv6 = false;
+    assert(!en75_whnat_ipv6);
+    assert(en75_set_whnat_ipv6("bad", NULL) == -EINVAL);
+    rtnl_busy = 1;
+    assert(en75_set_whnat_ipv6("1", NULL) == -EBUSY && !en75_whnat_ipv6);
+    rtnl_busy = 0;
     assert(!en75_whnat_download(&ppe, &sv6));
-    test_whnat_ipv6 = true;
+    assert(!en75_set_whnat_ipv6("1", NULL));
     assert(en75_whnat_download(&ppe, &sv6));
     /* PPPoE (0x0057) over VLAN 35 IPv6 download detection */
     _Alignas(4) u8 pppv6[112] = {};
@@ -411,11 +436,19 @@ int main(void)
     memcpy(rxv6 + 18, v6dl + 14, 44);
     wifi_rc = NET_XMIT_SUCCESS;
     int tx_v6 = tx, drops_v6 = drops;
-    test_whnat_ipv6 = false;
+    assert(!en75_set_whnat_ipv6("0", NULL));
     sv6 = (struct sk_buff){ .data = rxv6, .len = 18 + 44 };
     assert(en75_whnat_rx(&ppe, &sv6, 7, 0x16, 1, 0, &st));
     assert(drops == drops_v6 + 1 && tx == tx_v6);
-    test_whnat_ipv6 = true;
+    en75_whnat_active_vifs = 1;
+    assert(en75_set_whnat_ipv6("1", NULL) == -EBUSY && !en75_whnat_ipv6);
+    en75_whnat_active_vifs = 0;
+    assert(!en75_set_whnat_ipv6("1", NULL));
+    en75_whnat_active_vifs = 2;
+    assert(!en75_set_whnat_ipv6("1", NULL));
+    assert(en75_set_whnat_ipv6("0", NULL) == -EBUSY && en75_whnat_ipv6);
+    en75_whnat_active_vifs--;
+    assert(en75_set_whnat_ipv6("0", NULL) == -EBUSY && !rtnl_held);
     /* Truncated IPv6 (< 18 + 40) must drop */
     sv6 = (struct sk_buff){ .data = rxv6, .len = 18 + 39 };
     assert(en75_whnat_rx(&ppe, &sv6, 7, 0x16, 1, 0, &st));
@@ -425,6 +458,8 @@ int main(void)
     sv6 = (struct sk_buff){ .data = rxv6, .len = 18 + 44 };
     assert(en75_whnat_rx(&ppe, &sv6, 7, 0x16, 1, 0, &st));
     assert(tx == tx_v6 + 1 && sv6.protocol == htons(ETH_P_IPV6) && st.down6 == 1 && !rcu_depth);
+    en75_whnat_active_vifs--;
+    assert(!en75_set_whnat_ipv6("0", NULL) && !en75_whnat_ipv6 && !rtnl_held);
     return 0;
 }
 C
