@@ -245,6 +245,9 @@ with tempfile.TemporaryDirectory() as temp:
             assert b'parmtype=whnat_ipv6:bool' in ethernet
             assert re.search(r'\bR_MIPS_26\s+\w+\s+napi_consume_skb\b', reloc), 'TX completion batch missing napi_consume_skb'
             print('Patch 18 TX batch (napi_consume_skb), VDSL VLAN unwrap & opt-in IPv6 WHNAT markers OK')
+        if (ow/'package/kernel/econet-eth/patches/19-econet-eth-ipv6-whnat-actdp-and-stats.patch').is_file():
+            assert b'whnat_down6    : %llu' in ethernet
+            print('Patch 19 IPv6 WHNAT act_dp (offset 52) & whnat_down6 marker OK')
         if (ow/'package/kernel/mt76/patches/909-mt76-mips-dma-fastpath-and-tx-cleanup-batch.patch').is_file():
             mt76_ko = extract('-cat', 'lib/modules/6.18.39/mt76.ko')
             mt76_path = Path(temp) / 'mt76.ko'

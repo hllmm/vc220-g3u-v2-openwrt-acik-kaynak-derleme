@@ -1,0 +1,136 @@
+Subject: [PATCH] net: econet: program EN751221 FOE v1 IPv6 act_dp (offset 52) and add whnat_down6 counter
+
+On EN751221 FoE v1 (big-endian), the UDF/data word carrying act_dp (bits 31:24,
+value dp + 6) lives at word 10 (byte offset 40, ipv4.resv[8]) for IPv4 HNAPT,
+and at word 13 (byte offset 52, ipv6.resv[12]) for IPv6 5-tuple routes
+(EN7512 SDK _ipv6_5t_route / AIROHA_FOE_V1_IPV6_DATA_WORD).
+
+Leaving ipv6.resv[12] zero on IPv6 WHNAT download entries (dp=0, QDMA0_CPU)
+caused bound IPv6 flows to miss proper WHNAT CPU handoff and churn PPE cache
+flushes. Program ipv6.resv[12] = dp + 6 for IPv6 WHNAT entries (guarded by
+static_assert offset 52), clear VLAN_LAYER/VPM before setting WHNAT tag bits,
+and track IPv6 WHNAT download deliveries separately in whnat_down6 (per-CPU
+u64_stats, debugfs).
+
+--- a/econet_ppe.h
++++ b/econet_ppe.h
+@@ -231,6 +231,7 @@
+ static_assert(offsetof(struct en75_foe_entry, ipv4.l2.vlan2) == 54);
+ static_assert(offsetof(struct en75_foe_entry, ipv4.l2.smac) == 56);
+ static_assert(offsetof(struct en75_foe_entry, ipv4.l2.pppoe_id) == 62);
++static_assert(offsetof(struct en75_foe_entry, ipv6.resv[12]) == 52);
+ static_assert(offsetof(struct en75_foe_entry, ipv6.ib2) == 56);
+ static_assert(offsetof(struct en75_foe_entry, ipv6.l2.etype) == 60);
+ static_assert(offsetof(struct en75_foe_entry, ipv6.l2.dmac) == 64);
+@@ -290,6 +291,7 @@
+ 	u64_stats_t completed;
+ 	u64_stats_t returned;
+ 	u64_stats_t downstream;
++	u64_stats_t downstream6;
+ 	u64_stats_t fallback;
+ 	u64_stats_t dropped;
+ };
+@@ -297,6 +299,7 @@
+ /* Local NAPI poll accumulator: avoids per-packet atomics and sync barriers. */
+ struct en75_whnat_poll_stats {
+ 	u32 down;
++	u32 down6;
+ 	u32 ret;
+ 	u32 drop;
+ };
+@@ -401,6 +404,8 @@
+ 	u64_stats_update_begin(&p->syncp);
+ 	if (st->down)
+ 		u64_stats_add(&p->downstream, st->down);
++	if (unlikely(st->down6))
++		u64_stats_add(&p->downstream6, st->down6);
+ 	if (st->ret)
+ 		u64_stats_add(&p->returned, st->ret);
+ 	if (st->drop)
+--- a/econet_ppe.c
++++ b/econet_ppe.c
+@@ -755,9 +755,16 @@
+ 	if (dir != EN75_WIRED) {
+ 		if (ctx.dec_ttl)
+ 			foe.ib1 |= EN75_FOE_IB1_BIND_TTL;
+-		/* High byte of the IPv4 v1 data word (offset 40, BE). */
+-		if (!is_ipv6 && dp != ETX_FPORT_QDMA1_HWF)
+-			foe.ipv4.resv[8] = dp + 6;
++		/* High byte of the v1 data/udf word (BE):
++		 * IPv4 word 10 (offset 40) -> ipv4.resv[8]
++		 * IPv6 word 13 (offset 52) -> ipv6.resv[12]
++		 */
++		if (dp != ETX_FPORT_QDMA1_HWF) {
++			if (is_ipv6)
++				foe.ipv6.resv[12] = dp + 6;
++			else
++				foe.ipv4.resv[8] = dp + 6;
++		}
+ 	}
+ 
+ 	/* EN751221 PPE: kullanilmayan acnt ve meter gruplari 63 (0x3f = bypass) olmali */
+@@ -782,6 +789,7 @@
+ 		/* EN751221 BSWAP: native BE halfwords, etype in bits 31:16. */
+ 		l2->etype = EN75_WHNAT_ETYPE;
+ 		l2->vlan1 = whnat_vid;
++		foe.ib1 &= ~(EN75_FOE_IB1_BIND_VLAN_LAYER | EN75_FOE_IB1_BIND_VPM);
+ 		foe.ib1 |= FIELD_PREP(EN75_FOE_IB1_BIND_VLAN_LAYER, 1) |
+ 			   FIELD_PREP(EN75_FOE_IB1_BIND_VPM, EN75_FOE_VPM_8100);
+ 	}
+@@ -1079,12 +1087,12 @@
+ 	struct en75_ppe *ppe = m->private;
+ 	struct en75_whnat *wifi = &ppe->wifi;
+ 	u64 handed = 0, completed = 0, returned = 0;
+-	u64 downstream = 0, fallback = 0, dropped = 0;
++	u64 downstream = 0, downstream6 = 0, fallback = 0, dropped = 0;
+ 	int cpu;
+ 
+ 	for_each_possible_cpu(cpu) {
+ 		const struct en75_whnat_pcpu *p = per_cpu_ptr(wifi->pcpu, cpu);
+-		u64 h, c, r, d, f, dr;
++		u64 h, c, r, d, d6, f, dr;
+ 		unsigned int start;
+ 
+ 		do {
+@@ -1093,6 +1101,7 @@
+ 			c = u64_stats_read(&p->completed);
+ 			r = u64_stats_read(&p->returned);
+ 			d = u64_stats_read(&p->downstream);
++			d6 = u64_stats_read(&p->downstream6);
+ 			f = u64_stats_read(&p->fallback);
+ 			dr = u64_stats_read(&p->dropped);
+ 		} while (u64_stats_fetch_retry(&p->syncp, start));
+@@ -1101,6 +1110,7 @@
+ 		completed += c;
+ 		returned += r;
+ 		downstream += d;
++		downstream6 += d6;
+ 		fallback += f;
+ 		dropped += dr;
+ 	}
+@@ -1113,6 +1123,7 @@
+ 	seq_printf(m, "whnat_completed: %llu\n", completed);
+ 	seq_printf(m, "whnat_returned : %llu\n", returned);
+ 	seq_printf(m, "whnat_down     : %llu\n", downstream);
++	seq_printf(m, "whnat_down6    : %llu\n", downstream6);
+ 	seq_printf(m, "whnat_direct   : 1\n");
+ 	seq_printf(m, "whnat_batches  : %d\n", atomic_read(&wifi->batches));
+ 	seq_printf(m, "whnat_batched  : %d\n", atomic_read(&wifi->batched));
+--- a/econet_whnat.c
++++ b/econet_whnat.c
+@@ -315,10 +315,13 @@
+ 
+ 		/* dev_queue_xmit consumes skb. Evaluate its result once. */
+ 		rc = dev_queue_xmit(skb);
+-		if (unlikely(net_xmit_eval(rc)))
++		if (unlikely(net_xmit_eval(rc))) {
+ 			st->drop++;
+-		else
++		} else {
+ 			st->down++;
++			if (unlikely(inner == ETH_P_IPV6))
++				st->down6++;
++		}
+ 	} else {
+ 		if (reason == EN75_PPE_CRSN_HIT_UNBIND_RATE_REACH ||
+ 		    reason == EN75_PPE_CRSN_HIT_UNBIND)

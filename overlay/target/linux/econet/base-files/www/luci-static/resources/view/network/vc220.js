@@ -605,7 +605,8 @@ return view.extend({
 				('Doğrudan TX' + (stats.whnat_fastpath ? ' · Fastpath' : '')) :
 				number(stats.whnat_batches > 0 ? stats.whnat_batched / stats.whnat_batches : NaN, 2));
 			set('lock_contended', stats.whnat_rcu ?
-				('RCU (kilitsiz)' + (stats.whnat_ipv6 ? ' · IPv6 açık' : '')) :
+				('RCU (kilitsiz)' + (stats.whnat_ipv6 ?
+					(' · IPv6 açık' + (stats.whnat_down6 > 0 ? ' (' + number(stats.whnat_down6) + ')' : '')) : '')) :
 				number(stats.whnat_lock_contended));
 			set('flows', number(stats.active_flows));
 			set('foe', number(stats.tb_used) + ' / ' + number(stats.foe_entries));

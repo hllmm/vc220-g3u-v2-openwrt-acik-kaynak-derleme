@@ -51,6 +51,7 @@ patches = [
     '16-econet-eth-whnat-direct-tx.patch',
     '17-econet-eth-whnat-hotpath-opt.patch',
     '18-econet-eth-tx-batch-vdsl-and-ipv6-whnat.patch',
+    '19-econet-eth-ipv6-whnat-actdp-and-stats.patch',
 ]
 for pname in patches:
     sub = extract_file_patch(root / 'overlay/package/kernel/econet-eth/patches' / pname, targets)

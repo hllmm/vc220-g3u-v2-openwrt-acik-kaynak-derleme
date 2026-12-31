@@ -57,6 +57,7 @@ for pname in (
     '16-econet-eth-whnat-direct-tx.patch',
     '17-econet-eth-whnat-hotpath-opt.patch',
     '18-econet-eth-tx-batch-vdsl-and-ipv6-whnat.patch',
+    '19-econet-eth-ipv6-whnat-actdp-and-stats.patch',
 ):
     sub = extract_whnat_patch(root / 'overlay/package/kernel/econet-eth/patches' / pname)
     if sub.strip():
@@ -123,6 +124,7 @@ struct en75_whnat_vif {
 };
 struct en75_whnat_poll_stats {
     u32 down;
+    u32 down6;
     u32 ret;
     u32 drop;
 };
@@ -419,9 +421,10 @@ int main(void)
     assert(en75_whnat_rx(&ppe, &sv6, 7, 0x16, 1, 0, &st));
     assert(drops == drops_v6 + 2 && tx == tx_v6);
     /* Valid IPv6 delivers directly with protocol == htons(ETH_P_IPV6) */
+    assert(st.down6 == 0);
     sv6 = (struct sk_buff){ .data = rxv6, .len = 18 + 44 };
     assert(en75_whnat_rx(&ppe, &sv6, 7, 0x16, 1, 0, &st));
-    assert(tx == tx_v6 + 1 && sv6.protocol == htons(ETH_P_IPV6) && !rcu_depth);
+    assert(tx == tx_v6 + 1 && sv6.protocol == htons(ETH_P_IPV6) && st.down6 == 1 && !rcu_depth);
     return 0;
 }
 C
