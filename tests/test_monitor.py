@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import sys
@@ -89,6 +90,41 @@ class MonitorTests(unittest.TestCase):
             output = subprocess.check_output(['sh', '-c', line.removesuffix(path)],
                                              text=True, input=data)
             self.assertEqual(output, expected)
+
+    def test_irq_counters_per_cpu(self):
+        sample = self.monitor['SAMPLE']
+        command = re.search(r"(?ms)^awk '[^']*' /proc/interrupts$", sample)
+        command = command.group(0).removesuffix(' /proc/interrupts')
+        fixtures = (
+            ("           CPU0 CPU1\n"
+             " 8: 7 8 MIPS 0 IPI call\n"
+             " 9: 9 0 MIPS 1 IPI resched\n"
+             " 13: 12 0 MTK-PCI-MSI 0 mt7615e\n"
+             " 21: 24 1 en751221-intc 21 econet_eth-0.0\n"
+             " 30: 1234567 2000000 en751221-intc 30 timer\n"
+             " 40: 6 5 another_timer\nERR: 0\n",
+             {'irq_ipi_call_cpu0': 7, 'irq_ipi_call_cpu1': 8,
+              'irq_ipi_resched_cpu0': 9, 'irq_ipi_resched_cpu1': 0,
+              'irq_timer_cpu0': 1234567, 'irq_timer_cpu1': 2000000,
+              'irq_timer': 3234567, 'irq_mt7615e': 12, 'irq_econet_eth-0.0': 25}),
+            ("           CPU0\n 30: 42 en751221-intc 30 timer\n",
+             {'irq_timer_cpu0': 42, 'irq_timer': 42}),
+        )
+        for data, expected in fixtures:
+            with self.subTest(data=data):
+                output = subprocess.check_output(['sh', '-c', command],
+                                                 text=True, input=data)
+                counters = self.monitor['parse_sample'](
+                    'boot-a\n1\n' + output + 'vc220_sample_end\n')
+                del counters['boot'], counters['uptime']
+                self.assertEqual(counters, expected)
+
+    def test_dma_cursor_warning_is_captured(self):
+        warning = 'mt7615e 0001:01:00.0: invalid TX DMA cursor'
+        output = subprocess.check_output(
+            ['sh', '-c', 'dmesg() { cat; }; ' + self.monitor['LIVE']],
+            text=True, input=warning + '\nunrelated message\n')
+        self.assertEqual(output, warning + '\n')
 
     def test_missing_exit_status_has_deadline(self):
         result = reply(SAMPLE, ready=False)

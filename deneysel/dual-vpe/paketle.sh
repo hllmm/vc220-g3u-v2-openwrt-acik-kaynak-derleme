@@ -16,6 +16,21 @@ base=openwrt-econet-en751221-tplink_vc220-g3u-v2
 out="$root/cikti/dual-vpe/$variant"
 name="vc220-g3u-v2-deneysel-vpe-$variant"
 kernel_dir="$tree/build_dir/target-mips_24kc_musl/linux-econet_en751221/linux-6.18.39"
+hpt_patch=931-clocksource-timer-econet-guard-event-handler.patch
+pse_patch=914-mt7603-remap-pse-client-reset.patch
+cursor_patch=915-mt7663-validate-tx-dma-cursor.patch
+stability=0
+if [[ -f "$tree/target/linux/econet/patches-6.18/$hpt_patch" ]]; then
+    stability=1
+fi
+for patch in "$pse_patch" "$cursor_patch"; do
+    if [[ -f "$tree/package/kernel/mt76/patches/$patch" ]]; then
+        [[ $stability == 1 ]] || { echo "Incomplete stability patch set: $patch without $hpt_patch" >&2; exit 1; }
+    elif [[ $stability == 1 ]]; then
+        echo "Incomplete stability patch set: missing $patch" >&2
+        exit 1
+    fi
+done
 if [[ -f "$tree/package/kernel/econet-eth/patches/10-econet-eth-bql.patch" ]]; then
     out="$root/cikti/rc3-local/$variant"
     name="vc220-g3u-v2-rc3-local-$variant"
@@ -46,9 +61,11 @@ if [[ -f "$tree/package/kernel/econet-eth/patches/14-econet-eth-recheck-bridge-o
     out="$root/cikti/rc6-reload/$variant"
     name="vc220-g3u-v2-rc6-reload-$variant"
     for patch in "$root"/overlay/package/kernel/mt76/patches/*.patch; do
+        if [[ $stability == 0 && ( ${patch##*/} == "$pse_patch" || ${patch##*/} == "$cursor_patch" ) ]]; then continue; fi
         cmp "$patch" "$tree/package/kernel/mt76/patches/${patch##*/}"
     done
     for patch in "$root"/overlay/target/linux/econet/patches-6.18/*.patch; do
+        if [[ ${patch##*/} == "$hpt_patch" && $stability == 0 ]]; then continue; fi
         cmp "$patch" "$tree/target/linux/econet/patches-6.18/${patch##*/}"
     done
     mt76_dirs=("$(dirname "$kernel_dir")"/mt76-*)
@@ -57,8 +74,11 @@ if [[ -f "$tree/package/kernel/econet-eth/patches/14-econet-eth-recheck-bridge-o
     if [[ -f "$tree/package/kernel/mt76/patches/911-mt76-bound-mt7603-poll-and-release-failed-wcid.patch" ]]; then
         sh "$root/tests/test_mt76_stations.sh" "${mt76_dirs[0]}"
     fi
-    if [[ -f "$tree/package/kernel/mt76/patches/909-mt76-mips-dma-fastpath-and-tx-cleanup-batch.patch" ]]; then
-        sh "$root/tests/test_mt76_dma_opt.sh" "${mt76_dirs[0]}"
+    if [[ $stability == 1 ]]; then
+        sh "$root/tests/test_mt7603_pse_reset.sh" "${mt76_dirs[0]}"
+        env -u VC220_MT76_LEGACY sh "$root/tests/test_mt76_dma_opt.sh" "${mt76_dirs[0]}"
+    elif [[ -f "$tree/package/kernel/mt76/patches/909-mt76-mips-dma-fastpath-and-tx-cleanup-batch.patch" ]]; then
+        VC220_MT76_LEGACY=1 sh "$root/tests/test_mt76_dma_opt.sh" "${mt76_dirs[0]}"
     fi
 fi
 if [[ -f "$tree/package/kernel/econet-eth/patches/15-econet-eth-qdma-rx-refill.patch" ]]; then
@@ -95,6 +115,11 @@ fi
 if [[ -f "$tree/package/kernel/mt76/patches/911-mt76-bound-mt7603-poll-and-release-failed-wcid.patch" ]]; then
     out="$root/cikti/rc9-dev/$variant"
     name="vc220-g3u-v2-v0.1.0-rc.9-dev-dual-vpe-$variant"
+fi
+if [[ $stability == 1 ]]; then
+    sh "$root/tests/test_hpt_handler.sh" "$kernel_dir"
+    out="$root/cikti/vpe-stability-test/$variant"
+    name="vc220-g3u-v2-vpe-stability-test-$variant"
 fi
 if [[ $variant == dsl ]]; then
     cmp "$root/overlay/package/kernel/ecnt-dmt-612/ecnt_dmt_wrapper.c" \

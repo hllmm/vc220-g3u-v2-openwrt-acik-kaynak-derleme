@@ -1,0 +1,23 @@
+Subject: [PATCH] wifi: mt7603: remap each PSE client reset access
+
+The MT7603 PSE client reset caches a PCIe window offset across writes
+and sleeping polls. Other register accesses can retarget that window,
+and the cached offset bypasses the IRQ-safe remap wrappers.
+
+Pass the physical register address to the existing accessors so that
+lock scope is limited to each remap and access. Keep the reset order
+and the poll waits unchanged.
+
+--- a/mt7603/mac.c
++++ b/mt7603/mac.c
+@@ -1386,9 +1386,6 @@
+ void mt7603_pse_client_reset(struct mt7603_dev *dev)
+ {
+-	u32 addr;
+-
+-	addr = mt7603_reg_map(dev, MT_CLIENT_BASE_PHYS_ADDR +
+-				   MT_CLIENT_RESET_TX);
++	u32 addr = MT_CLIENT_BASE_PHYS_ADDR + MT_CLIENT_RESET_TX;
+ 
+ 	/* Clear previous reset state */
+ 	mt76_clear(dev, addr,

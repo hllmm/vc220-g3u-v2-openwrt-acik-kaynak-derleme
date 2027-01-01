@@ -1,0 +1,106 @@
+Subject: [PATCH] wifi: mt76: check the MT7663 TX DMA completion cursor
+
+For normal MT7663 TX cleanup, accept a hardware DMA index only if it
+falls within the ring and within both the pending and published ranges.
+Enqueue updates queued before writing the CPU index, so queued alone
+cannot distinguish descriptors still being prepared. Apply the same
+check after refreshing the index, accounting for earlier reclamation.
+
+Stop at the first invalid sample, commit any earlier valid work and
+warn after unlocking. Leave flushes and other chips unchanged.
+
+--- a/dma.c
++++ b/dma.c
+@@ -415,11 +415,42 @@
+ 	spin_unlock_bh(&q->lock);
+ }
+ 
++static bool mt76_dma_tx_valid_idx(struct mt76_queue *q, u32 idx,
++				  int tail, int done)
++{
++	u32 posted_idx;
++	int distance, posted;
++
++	if (idx >= (u32)q->ndesc)
++		return false;
++
++	distance = (int)idx - tail;
++	if (distance < 0)
++		distance += q->ndesc;
++
++	if (!distance)
++		return true;
++
++	/* The producer can increase queued before updating the doorbell. */
++	posted_idx = Q_READ(q, cpu_idx);
++	if (posted_idx >= (u32)q->ndesc)
++		return false;
++	posted = (int)posted_idx - tail;
++	if (posted < 0)
++		posted += q->ndesc;
++
++	/* Reclaimed descriptors in the local batch still count in queued. */
++	return distance <= posted && posted <= READ_ONCE(q->queued) - done;
++}
++
+ static void
+ mt76_dma_tx_cleanup(struct mt76_dev *dev, struct mt76_queue *q, bool flush)
+ {
+ 	struct mt76_queue_entry entry;
+-	bool bounded = !flush && (is_mt7663(dev) || mt76_chip(dev) == 0x7603);
++	bool check_idx = !flush && is_mt7663(dev);
++	bool bounded = check_idx || (!flush && mt76_chip(dev) == 0x7603);
++	bool invalid = false;
++	u32 idx;
+ 	int last, tail, done = 0;
+ 	int remaining, batch;
+ 
+@@ -440,8 +471,14 @@
+ 	tail = q->tail;
+ 	if (flush)
+ 		last = -1;
+-	else
+-		last = Q_READ(q, dma_idx);
++	else {
++		idx = Q_READ(q, dma_idx);
++		if (check_idx && unlikely(!mt76_dma_tx_valid_idx(q, idx, tail, done))) {
++			invalid = true;
++			goto commit;
++		}
++		last = idx;
++	}
+ 
+ 	while (READ_ONCE(q->queued) - done > 0 && tail != last) {
+ 		mt76_dma_tx_cleanup_idx(dev, q, tail, &entry);
+@@ -472,15 +509,28 @@
+ 			if (++batch == 64 || !remaining)
+ 				break;
+ 		}
+-		if (!flush && tail == last)
+-			last = Q_READ(q, dma_idx);
++		if (!flush && tail == last) {
++			idx = Q_READ(q, dma_idx);
++			if (check_idx && unlikely(!mt76_dma_tx_valid_idx(q, idx, tail, done))) {
++				invalid = true;
++				break;
++			}
++			last = idx;
++		}
+ 	}
++commit:
+ 	if (done)
+ 		mt76_dma_tx_cleanup_commit(q, tail, done);
+ 	spin_unlock_bh(&q->cleanup_lock);
+ 
++	if (invalid)
++		dev_warn_ratelimited(dev->dev,
++				     "MT7663: invalid TX DMA cursor %#x (tail %d, ring size %d)\n",
++				     idx, tail, q->ndesc);
++
+ 	/* Finish the backlog even if no further notification arrives. */
+-	if (bounded && remaining && batch == 64 && READ_ONCE(q->queued)) {
++	if (!invalid && bounded && remaining && batch == 64 &&
++	    READ_ONCE(q->queued)) {
+ 		done = 0;
+ 		goto again;
+ 	}

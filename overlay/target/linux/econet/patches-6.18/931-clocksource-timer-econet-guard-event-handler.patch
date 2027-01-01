@@ -1,0 +1,23 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] clocksource/drivers/timer-econet: guard missing event handler
+
+Clockevent registration does not guarantee that the device is selected
+and has an event handler. Acknowledge a pending timer interrupt as before
+but only dispatch it to an installed callback.
+
+Follow the additional guard in the upstream clockevent setup proposal:
+https://lkml.indiana.edu/hypermail/linux/kernel/2611.2/04782.html
+
+--- a/drivers/clocksource/timer-econet-en751221.c
++++ b/drivers/clocksource/timer-econet-en751221.c
+@@ -86,7 +86,9 @@ static irqreturn_t cevt_interrupt(int irq, void *dev_id)
+ 		return IRQ_NONE;
+ 
+ 	iowrite32(U32_MAX, reg_compare(cpu));
+-	dev->event_handler(dev);
++	if (dev->event_handler)
++		dev->event_handler(dev);
++
+ 	return IRQ_HANDLED;
+ }
+ 

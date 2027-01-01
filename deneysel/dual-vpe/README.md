@@ -135,7 +135,7 @@ py -3.10 deneysel/dual-vpe/kararlilik-izle.py vc220-izleme.jsonl
 
 Windows'ta birden fazla ağ bağlantısı varsa `Get-NetIPAddress -AddressFamily IPv4` çıktısındaki ilgili IP ve arabirim numarası `--source` ve `--if-index` ile seçilebilir. Yalnızca telefondan yapılan ölçüm, telefonun ağ değiştirmesi ile cihaz kilitlenmesini her zaman ayırt edemez. Ethernet üzerinden gözlem bu belirsizliği azaltır.
 
-RC.7 izleyicisi eksik örneği, geçersiz çalışma süresini veya gelmeyen SSH çıkış durumunu `IncompleteSample` olarak kaydeder ve sonraki turda tekrar bağlanır. Cihaz modeli, sunucu anahtarı veya kullanıcı doğrulaması başarısız olursa durur. `oom_kill`, `whnat_fallback`, `whnat_ipv6` ve `whnat_down6` sayaç ve durumlarını da toplar.
+İzleyici eksik örneği, geçersiz çalışma süresini veya gelmeyen SSH çıkış durumunu `IncompleteSample` olarak kaydeder ve sonraki turda tekrar bağlanır. Cihaz modeli, sunucu anahtarı veya kullanıcı doğrulaması başarısız olursa durur. `oom_kill`, `whnat_fallback`, `whnat_ipv6` ve `whnat_down6` sayaç ve durumlarını da toplar. Timer, IPI call ve IPI resched sayaçlarını `irq_timer_cpu0`, `irq_ipi_call_cpu0`, `irq_ipi_resched_cpu0` (ve varsa `cpu1`) olarak ayrı yazar. Görünmeyen CPU/IRQ için sıfır üretmez. Bunlar işlenen kesme sayılarıdır; gönderilen veya kaybolan IPI sayısı değildir.
 
 Bağlantı sorunu `error` satırı üretir. Erişim döndüğünde farklı açılış kimliği görülürse betik `new_boot` kaydına filtrelenmiş pstore satırlarını ekler. `start` kaydındaki pstore verisi ölçümden önceki açılışa aittir. Kimlik değişimi yeniden başlamayı gösterir, sebebi ayrıca incelenmelidir.
 

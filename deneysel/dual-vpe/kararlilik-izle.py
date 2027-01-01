@@ -24,7 +24,31 @@ echo "wan_rx $(cat /sys/class/net/wan/statistics/rx_bytes)"
 echo "wan_down $(cat /sys/class/net/wan/carrier_down_count)"
 echo "wan_s $(ubus -t 2 call network.interface.wan status | awk '/"uptime"/{print int($2)}')"
 echo "watchdog $(ubus -t 2 call system watchdog | awk -F'"' '/"status"/{print $4}')"
-awk '/mt7615e|econet_eth-0.0| timer$/{print "irq_"$NF,$2+$3}' /proc/interrupts
+awk '
+NR == 1 {
+    for (i = 1; i <= NF; i++)
+        if ($i ~ /^CPU[0-9]+$/) cpu[i] = tolower($i)
+    cols = NF
+    next
+}
+$1 ~ /^[0-9]+:$/ && ($NF == "mt7615e" || $NF == "econet_eth-0.0" ||
+                        $NF == "timer" || $(NF-1) == "IPI") {
+    name = $NF
+    split_irq = (name == "timer")
+    if ($(NF-1) == "IPI") {
+        if (name != "call" && name != "resched") next
+        name = "ipi_" name
+        split_irq = 1
+    }
+    total = 0
+    for (i = 1; i <= cols; i++) {
+        count = $(i+1)
+        if (!cpu[i] || count !~ /^[0-9]+$/) continue
+        total += count
+        if (split_irq) printf "irq_%s_%s %s\n", name, cpu[i], count
+    }
+    if (name == "timer" || !split_irq) printf "irq_%s %.0f\n", name, total
+}' /proc/interrupts
 awk '/^(whnat_enabled |whnat_ipv6 |whnat_down |whnat_down6 |whnat_fallback |whnat_dropped |cache_flush_timeout |active_flows |bind_ok |flow_add |flow_del )/{print $1,$3}' /sys/kernel/debug/econet_eth_ppe/stats
 awk '$1 == "oom_kill" {print $1,$2}' /proc/vmstat
 awk 'NR>1{s+=$3} END{print "txq_5g",s+0}' /sys/kernel/debug/ieee80211/phy1/mt76/xmit-queues
@@ -43,10 +67,10 @@ ERRORS = r"""
 for file in /sys/fs/pstore/*; do
     test -f "$file" || continue
     echo "pstore $(basename "$file")"
-    grep -Ei 'QDMA RX refill|call trace|kernel panic|oops:|lockup|rcu.*stall|watchdog|reboot:|WHNAT (phy|off)|ecc:|out of memory|oom-kill|blocked for more than|econet_ptm: (reset failed|MAC idle timeout)' "$file" | tail -35
+    grep -Ei 'QDMA RX refill|invalid TX DMA cursor|call trace|kernel panic|oops:|lockup|rcu.*stall|watchdog|reboot:|WHNAT (phy|off)|ecc:|out of memory|oom-kill|blocked for more than|econet_ptm: (reset failed|MAC idle timeout)' "$file" | tail -35
 done
 """
-LIVE = r"""dmesg | grep -Ei 'QDMA RX refill|mt7663:|cache flush timeout|WARNING: CPU|soft lockup|hard lockup|rcu.*stall|out of memory|oom-kill|blocked for more than|econet_ptm: (reset failed|MAC idle timeout)' | tail -8"""
+LIVE = r"""dmesg | grep -Ei 'QDMA RX refill|invalid TX DMA cursor|mt7663:|cache flush timeout|WARNING: CPU|soft lockup|hard lockup|rcu.*stall|out of memory|oom-kill|blocked for more than|econet_ptm: (reset failed|MAC idle timeout)' | tail -8"""
 
 
 class IncompleteSample(EOFError):

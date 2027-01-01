@@ -15,6 +15,7 @@ args.add_argument("--fiber", action="store_true", help="Require Ethernet-only de
 args.add_argument("--initramfs", type=Path, help="Also inspect the companion RAM kernel")
 opts = args.parse_args()
 ow = opts.tree.resolve()
+stability = (ow/'target/linux/econet/patches-6.18/931-clocksource-timer-econet-guard-event-handler.patch').is_file()
 binfile = opts.image
 assert binfile.stat().st_size <= 0x2200000
 data = binfile.read_bytes()
@@ -104,6 +105,25 @@ def cpio_files(buf, check_modes=False):
         pos = (pos+size+3) & ~3
 
 k = unpack_linux(kernel)
+if stability:
+    assert opts.dual_vpe, 'stability build requires dual-VPE checks'
+    objdumps = sorted((ow/'staging_dir').glob('toolchain-mips_*/bin/*-objdump'))
+    assert objdumps, 'MIPS objdump missing for stability checks'
+    objdump = objdumps[0]
+    hpt = sp.check_output([objdump, '-d', '--disassemble=cevt_interrupt', kdir/'vmlinux'], text=True)
+    insns = re.findall(r'^\s*([0-9a-f]+):[ \t]+([0-9a-f]{8})[ \t]+(\w+)[ \t]*([^\n]*)', hpt, re.M)
+    guarded_calls = []
+    for i, (addr, _, mnemonic, operands) in enumerate(insns):
+        if mnemonic != 'jalr' or i < 3 or i + 1 >= len(insns):
+            continue
+        _, _, branch, branch_args = insns[i - 2]  # MIPS branch delay slot precedes jalr.
+        guard = re.fullmatch(r'(\w+),([0-9a-f]+)\s+<cevt_interrupt[^>]*>', branch_args)
+        if branch == 'beqz' and guard and guard[1] == operands and int(guard[2], 16) > int(addr, 16) + 4:
+            guarded_calls.append(bytes.fromhex(''.join(row[1] for row in insns[i - 3:i + 2])))
+    assert len(guarded_calls) == 1, 'expected one guarded HPT indirect call in vmlinux'
+    hpt_guard = guarded_calls[0]
+    assert hpt_guard in k, 'guarded HPT callback missing in the sysupgrade kernel'
+    print('Stability HPT: guarded callback found in the packaged kernel')
 print(re.search(b'Linux version [ -~]{1,220}',k)[0].decode())
 if opts.dual_vpe:
     for function in (b'en751221_init_secondary', b'econet_cpu_dispatch0',
@@ -287,6 +307,16 @@ with tempfile.TemporaryDirectory() as temp:
             print('RC.7 WHNAT IPv6 parameter guard OK')
         if (ow/'package/kernel/mt76/patches/909-mt76-mips-dma-fastpath-and-tx-cleanup-batch.patch').is_file():
             mt76_ko = extract('-cat', 'lib/modules/6.18.39/mt76.ko')
+            if stability:
+                assert b'invalid TX DMA cursor' in mt76_ko, 'MT7663 TX cursor diagnostics missing'
+                mt7603_path = Path(temp)/'mt7603e.ko'
+                mt7603_path.write_bytes(extract('-cat', 'lib/modules/6.18.39/mt7603e.ko'))
+                pse = sp.check_output([objdump, '-dr', '--disassemble=mt7603_pse_client_reset',
+                                       mt7603_path], text=True)
+                assert '<mt7603_pse_client_reset>:' in pse, 'PSE client reset function missing'
+                assert not re.search(r'\bR_MIPS_26\s+mt7603_reg_map\b', pse), 'PSE reset still caches a remap'
+                assert len(re.findall(r'\bR_MIPS_26\s+____mt76_poll_msec\b', pse)) == 2, 'PSE reset polls missing'
+                print('Stability MT76: TX cursor diagnostics and per-access PSE remap found in packaged modules')
             mt76_path = Path(temp) / 'mt76.ko'
             mt76_path.write_bytes(mt76_ko)
             objdumps = sorted((ow / 'staging_dir').glob('toolchain-mips_*/bin/*-objdump'))
@@ -359,6 +389,10 @@ with tempfile.TemporaryDirectory() as temp:
         assert b'en751221_init_secondary' in ram_kernel and b'econet_cpu_dispatch1' in ram_kernel
         ram = cpio_files(ram_kernel, check_modes=rc3)
         assert 'init' in ram
+        if stability:
+            assert hpt_guard in ram_kernel, 'guarded HPT callback missing in the RAM kernel'
+            mt7603_module = 'lib/modules/6.18.39/mt7603e.ko'
+            assert ram[mt7603_module] == extract('-cat', mt7603_module), 'MT7603 module differs in RAM image'
         if rc4:
             for name in performance:
                 assert ram[name] == (base/name).read_bytes(), name

@@ -32,6 +32,8 @@ sed -n '
 /^void mt76_queue_tx_complete(/,/^}/p
 ' "$dir/tx.c" >> "$work/mt76_opt.h"
 
+sed -n '/^static bool mt76_dma_tx_valid_idx(/,/^}/p' "$dir/dma.c" >> "$work/mt76_opt.h"
+
 sed -n '
 /^static void$/{
     N
@@ -55,6 +57,11 @@ sed -n '
 # Rebuild the pre-910 cleanup path on a disposable copy.
 mkdir "$work/before"
 cp "$dir/mt76.h" "$dir/tx.c" "$dir/dma.c" "$work/before/"
+cursor_patch=overlay/package/kernel/mt76/patches/915-mt7663-validate-tx-dma-cursor.patch
+if [ -f "$cursor_patch" ] &&
+   patch -s -R --force --dry-run --fuzz=0 -d "$work/before" -p1 < "$cursor_patch" >/dev/null; then
+    patch -s -R --force --fuzz=0 -d "$work/before" -p1 < "$cursor_patch"
+fi
 patch -s -R --batch --fuzz=0 -d "$work/before" -p1 \
     < overlay/package/kernel/mt76/patches/912-mt7603-bound-tx-cleanup.patch
 sed -n '/^mt76_dma_tx_cleanup(/,/^}/p' "$work/before/dma.c" |
@@ -79,6 +86,7 @@ ${CC:-cc} -std=gnu11 -Wall -Werror -O2 -I"$work" -x c -o "$work/test" - <<'C'
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef uint16_t u16;
@@ -110,6 +118,7 @@ struct mt76_driver_ops {
 
 struct mt76_dev {
     const struct mt76_driver_ops *drv;
+    void *dev;
     int tx_wait;
     bool mt7663;
     u16 chip;
@@ -119,9 +128,10 @@ struct mt76_dev {
 
 static int q_lock_held, cleanup_lock_held;
 static int q_locks, cleanup_locks, dma_idx_reads, sync_calls, kick_calls;
-static int wake_calls, cleaned_idx_calls, npu_calls, put_txwi_calls;
+static int wake_calls, cleaned_idx_calls, npu_calls, put_txwi_calls, warn_calls;
 static int skb_complete_calls, skb_seen_queued, skb_seen_tail;
 static int hw_dma_idx, hw_dma_idx_next, inject_more_on_reread;
+static int hw_cpu_idx_override = -1;
 static int more_batches, window, max_window, competitor;
 static struct mt76_queue *active_q;
 static struct sk_buff *refill_skb;
@@ -172,6 +182,12 @@ static int Q_READ_dma_idx(struct mt76_queue *q) {
     }
     return hw_dma_idx;
 }
+static int __attribute__((unused)) Q_READ_cpu_idx(struct mt76_queue *q) {
+    assert(cleanup_lock_held && !q_lock_held);
+    if (hw_cpu_idx_override >= 0)
+        return hw_cpu_idx_override;
+    return (q->tail + q->queued) % q->ndesc;
+}
 #define Q_READ(q, field) Q_READ_##field(q)
 
 static void mt76_dma_tx_cleanup_idx(struct mt76_dev *dev, struct mt76_queue *q,
@@ -204,6 +220,14 @@ static void mt76_dma_kick_queue(struct mt76_dev *dev, struct mt76_queue *q) {
 }
 static void wake_up(int *wq) { (*wq)++; wake_calls++; }
 
+static void __attribute__((unused, format(printf, 2, 3)))
+dev_warn_ratelimited(void *dev, const char *fmt, ...) {
+    (void)dev;
+    assert(strstr(fmt, "invalid TX DMA cursor"));
+    assert(!q_lock_held && !cleanup_lock_held);
+    warn_calls++;
+}
+
 static void fake_tx_complete_skb(struct mt76_dev *dev, struct mt76_queue_entry *e) {
     (void)dev;
     assert(e->skb && cleanup_lock_held && !q_lock_held);
@@ -217,10 +241,65 @@ static void fake_tx_complete_skb(struct mt76_dev *dev, struct mt76_queue_entry *
 
 static void reset_counters(void) {
     q_locks = cleanup_locks = dma_idx_reads = sync_calls = kick_calls = 0;
-    wake_calls = cleaned_idx_calls = npu_calls = put_txwi_calls = 0;
+    wake_calls = cleaned_idx_calls = npu_calls = put_txwi_calls = warn_calls = 0;
     skb_complete_calls = skb_seen_queued = skb_seen_tail = 0;
     inject_more_on_reread = 0;
+    hw_cpu_idx_override = -1;
     more_batches = window = max_window = competitor = 0;
+}
+
+static int test_mt7663_cursor(struct mt76_dev *dev) {
+    static const struct {
+        const char *name;
+        int tail, queued, cursor, refresh;
+        bool reread;
+        int cleaned, pending, warnings, posted;
+    } cases[] = {
+        { "unchanged cursor",            9, 5,  9,  0, false, 0, 5, 0, -1 },
+        { "valid partial wrap",         62, 5,  0,  0, false, 2, 3, 0, -1 },
+        { "initial at ring size",        9, 5, 64,  0, false, 0, 5, 1, -1 },
+        { "initial all bits set",        9, 5, -1,  0, false, 0, 5, 1, -1 },
+        { "initial beyond pending",    62, 5,  4,  0, false, 0, 5, 1, -1 },
+        { "initial beyond posted",     62, 5,  1,  0, false, 0, 5, 1,  0 },
+        { "invalid producer cursor",     9, 5, 10,  0, false, 0, 5, 1, 64 },
+        { "valid reread after refill",  62, 5,  0,  6, true,  8, 0, 0, -1 },
+        { "refreshed at ring size",     62, 5,  0, 64, true,  2, 6, 1, -1 },
+        { "refreshed beyond pending",  62, 5,  0,  7, true,  2, 6, 1, -1 },
+        { "refreshed beyond posted",   62, 5,  0,  1, true,  2, 6, 1,  0 },
+    };
+    struct mt76_queue *saved_q = active_q;
+    struct mt76_txwi_cache pending_txwi;
+    struct mt76_queue q;
+    int failed = 0;
+
+    active_q = &q;
+    for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const typeof(cases[0]) *c = &cases[i];
+        int expected_tail = (c->tail + c->cleaned) % 64;
+
+        reset_counters();
+        q = (struct mt76_queue){ .ndesc = 64, .tail = c->tail, .queued = c->queued };
+        if (c->pending)
+            q.entry[expected_tail].txwi = &pending_txwi;
+        hw_dma_idx = c->cursor;
+        hw_dma_idx_next = c->refresh;
+        hw_cpu_idx_override = c->posted;
+        inject_more_on_reread = c->reread;
+        mt76_dma_tx_cleanup(dev, &q, false);
+
+        if (cleaned_idx_calls != c->cleaned || npu_calls != c->cleaned ||
+            q.tail != expected_tail || q.queued != c->pending ||
+            warn_calls != c->warnings || wake_calls != !c->pending ||
+            (c->pending && q.entry[expected_tail].txwi != &pending_txwi)) {
+            fprintf(stderr, "FAIL MT7663 %s: cleaned=%d/%d tail=%d/%d pending=%d/%d warnings=%d/%d\n",
+                    c->name, cleaned_idx_calls, c->cleaned, q.tail,
+                    expected_tail, q.queued, c->pending, warn_calls, c->warnings);
+            failed = 1;
+        }
+        assert(!q_lock_held && !cleanup_lock_held && !sync_calls && !kick_calls);
+    }
+    active_q = saved_q;
+    return failed;
 }
 
 int main(void) {
@@ -388,6 +467,14 @@ int main(void) {
                old, skb_complete_calls, calls, max_window);
     }
     puts("MT76 DMA wrap, bounded cleanup, concurrent cleaner and flush OK");
+    if (!getenv("VC220_MT76_LEGACY")) {
+        dev.mt7663 = true;
+        dev.chip = 0x7663;
+        dev.drv = &ops_7663;
+        if (test_mt7663_cursor(&dev))
+            return 1;
+        puts("MT7663 valid and invalid DMA cursor handling OK");
+    }
     return 0;
 }
 C
