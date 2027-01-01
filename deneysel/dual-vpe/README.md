@@ -14,7 +14,7 @@ Fiziksel VDSL senkronu, VDSL üzerinden PPPoE, uzun süreli kararlılık ve tek 
 
 ## RPS
 
-RPS, gelen ağ akışlarının işlenmesini iki VPE'ye dağıtabilir. `v0.1.0-rc.1` sürümünden itibaren her iki profilde de ilk açılışta `99-vc220-defaults` mevcut bir tercih yoksa ve iki VPE çevrimiçiyse `packet_steering=2` ayarlar. Tek VPE'li imajda bu adım atlanır. Ayarlarını koruyan kullanıcıların açıkça kaydettiği 0, 1 veya 2 değeri korunur. Linux üzerinde `python3 -B tests/test_rps_defaults.py` ile bu koşulları sınayabilirsiniz.
+RPS, gelen ağ akışlarının işlenmesini iki VPE'ye dağıtabilir. Ancak EN751221 (MIPS 34Kc VEIC) üzerinde `packet_steering=2` (`rps_cpus=3`) yoğun çift yönlü Wi-Fi trafiğinde çift VPE IPI (`dvpe`/`evpe`) yolunu zorlayarak donanım watchdog sıfırlamasına yol açtığı için ilk açılışta `99-vc220-defaults` mevcut bir tercih yoksa ve iki VPE çevrimiçiyse `packet_steering=0` ayarlar (tanımsız bırakıldığında OpenWrt RPS'yi yine açar). Tek VPE'li imajda bu adım atlanır. Ayarlarını koruyan kullanıcıların açıkça kaydettiği 0, 1 veya 2 değeri korunur. Linux üzerinde `python3 -B tests/test_rps_defaults.py` ile bu koşulları sınayabilirsiniz.
 
 Aşağıdaki örnek eski sürümlerde elle etkinleştirmek içindir. Bekleyen ağ değişikliği varsa önce onu inceleyin. Önceki `packet_steering` değerini geri dönüş için kaydedin.
 

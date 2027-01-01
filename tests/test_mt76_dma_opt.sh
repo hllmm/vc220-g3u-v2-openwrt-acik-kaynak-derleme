@@ -56,10 +56,15 @@ sed -n '
 mkdir "$work/before"
 cp "$dir/mt76.h" "$dir/tx.c" "$dir/dma.c" "$work/before/"
 patch -s -R --batch --fuzz=0 -d "$work/before" -p1 \
+    < overlay/package/kernel/mt76/patches/912-mt7603-bound-tx-cleanup.patch
+sed -n '/^mt76_dma_tx_cleanup(/,/^}/p' "$work/before/dma.c" |
+    sed '1i static void
+        s/mt76_dma_tx_cleanup(/rc8_dma_tx_cleanup(/g' > "$work/before.h"
+patch -s -R --batch --fuzz=0 -d "$work/before" -p1 \
     < overlay/package/kernel/mt76/patches/910-mt7663-bound-tx-cleanup-and-rx-work.patch
 sed -n '/^mt76_dma_tx_cleanup(/,/^}/p' "$work/before/dma.c" |
     sed '1i static void
-        s/mt76_dma_tx_cleanup(/before_dma_tx_cleanup(/g' > "$work/before.h"
+        s/mt76_dma_tx_cleanup(/before_dma_tx_cleanup(/g' >> "$work/before.h"
 patch -s -R --batch --fuzz=0 -d "$work/before" -p1 \
     < overlay/package/kernel/mt76/patches/909-mt76-mips-dma-fastpath-and-tx-cleanup-batch.patch
 {
@@ -107,8 +112,10 @@ struct mt76_dev {
     const struct mt76_driver_ops *drv;
     int tx_wait;
     bool mt7663;
+    u16 chip;
 };
 #define is_mt7663(dev) ((dev)->mt7663)
+#define mt76_chip(dev) ((dev)->chip)
 
 static int q_lock_held, cleanup_lock_held;
 static int q_locks, cleanup_locks, dma_idx_reads, sync_calls, kick_calls;
@@ -117,6 +124,7 @@ static int skb_complete_calls, skb_seen_queued, skb_seen_tail;
 static int hw_dma_idx, hw_dma_idx_next, inject_more_on_reread;
 static int more_batches, window, max_window, competitor;
 static struct mt76_queue *active_q;
+static struct sk_buff *refill_skb;
 
 static void spin_lock_bh(int *l) {
     assert(!*l);
@@ -131,6 +139,9 @@ static void spin_unlock_bh(int *l) {
         q_lock_held = 0;
         if (more_batches && !active_q->queued) {
             assert(active_q->tail == hw_dma_idx);
+            if (refill_skb)
+                for (int i = 0; i < 32; i++)
+                    active_q->entry[(hw_dma_idx + i) % active_q->ndesc].skb = refill_skb;
             active_q->queued = 32;
             hw_dma_idx = (hw_dma_idx + 32) % active_q->ndesc;
             more_batches--;
@@ -259,6 +270,7 @@ int main(void) {
     /* 5. Mixed: 5 token frames, 1 skb frame, 4 token frames (with txwi free on mt7603) */
     reset_counters();
     dev.drv = &ops_7603;
+    dev.chip = 0x7603;
     dev.mt7663 = false;
     q.tail = 60; q.queued = 10; hw_dma_idx = (60 + 10) % 64; /* 6 */
     q.entry[(60 + 5) % 64].skb = &skb; /* idx 1 */
@@ -270,6 +282,7 @@ int main(void) {
     /* 6. Concurrent producer adds 3 frames before dma_idx re-read */
     reset_counters();
     dev.drv = &ops_7663;
+    dev.chip = 0x7663;
     dev.mt7663 = true;
     q.tail = 10; q.queued = 4; hw_dma_idx = 14; hw_dma_idx_next = 17;
     inject_more_on_reread = 1;
@@ -345,9 +358,35 @@ int main(void) {
     assert(!q.queued && max_window == 150 && sync_calls == 1 && kick_calls == 1);
     reset_counters();
     dev.mt7663 = false;
+    dev.chip = 0x7628; /* Other chips retain the original cleanup path. */
     q.tail = 0; q.queued = hw_dma_idx = 200;
     mt76_dma_tx_cleanup(&dev, &q, false);
     assert(!q.queued && max_window == 200 && cleanup_locks == 1);
+    /* MT7603 producer replenishes real skb entries across four wraps. */
+    dev.chip = 0x7603;
+    dev.drv = &ops_7603;
+    refill_skb = &skb;
+    for (int old = 1; old >= 0; old--) {
+        reset_counters();
+        q.ndesc = 256;
+        q.tail = 0;
+        q.queued = hw_dma_idx = 32;
+        for (int i = 0; i < 32; i++)
+            q.entry[i].skb = &skb;
+        more_batches = 31;
+        int calls = 0;
+        while (q.queued) {
+            assert(++calls <= 4);
+            if (old)
+                rc8_dma_tx_cleanup(&dev, &q, false);
+            else
+                mt76_dma_tx_cleanup(&dev, &q, false);
+        }
+        assert(calls == (old ? 1 : 4) && max_window == (old ? 1024 : 64));
+        assert(!more_batches && !q.tail && skb_complete_calls == 1024);
+        printf("mt7603 old=%d completed=%d calls=%d max_per_lock=%d\n",
+               old, skb_complete_calls, calls, max_window);
+    }
     puts("MT76 DMA wrap, bounded cleanup, concurrent cleaner and flush OK");
     return 0;
 }

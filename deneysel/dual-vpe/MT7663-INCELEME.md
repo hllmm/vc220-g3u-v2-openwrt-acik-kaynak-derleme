@@ -74,6 +74,16 @@ Test, kilitlerin alınma sayısını ve sıra bütünlüğünü ölçüyor. Ger�
 
 RC.8, Ethernet yamaları 21 ve 22 ile MT7663 yaması 910’u birlikte içerir. WAN taşıyıcı kaybını veya yeniden başlamayı giderdikleri henüz gösterilmedi.
 
+## RC.8 sonrası kaynak düzeltmeleri
+
+`v0.1.0-rc.9-dev` için aşağıdaki senaryolar sürücülerden çıkarılan C işlevleriyle bilgisayarda sınandı. Donanım kayıtları ve eşzamanlı olaylar testte taklit edildi. Mevcut USB kayıtlarında bu senaryoları yeniden başlamaya bağlayan bir bulgu yok.
+
+- [Ethernet 23](../../overlay/package/kernel/econet-eth/patches/23-econet-eth-check-rx-dma-window.patch) alım konumunun donanıma verilmiş tamponların sınırları içinde olduğunu kontrol eder. Sekiz girişli testte `0xffffffff` okunduğunda RC.8'in 16 tesliminden 9'u tekrardı. Yama geçersiz değerde hiçbir tamponu teslim etmedi ve sonraki geçerli değerde devam etti. Tekrarlayan hata için çekirdek günlüğünde `QDMA RX invalid cursor` aranabilir.
+- [Wi-Fi 911](../../overlay/package/kernel/mt76/patches/911-mt76-bound-mt7603-poll-and-release-failed-wcid.patch) 2,4 GHz istasyon sayaçlarını her tur başındaki listeyle sınırlar. İşlenirken yeniden eklenen aynı istemci 64 kez tek turda işleniyordu. Testte artık her turda bir kez işlendi. Sürücü listeden kaldırılmış istasyonları atlar.
+- Aynı yama 5 GHz'de uyanma, BSS ayarı veya istasyon ekleme hatalarında ayrılan istemci yuvasını geri verir. Dört yuvalı testte bir mevcut istemci korunurken üç başarısız denemeden sonraki kayıt RC.8'de `ENOSPC` döndürdü. Yamalı kodda kayıt başarılı oldu. Bu hata yeni bağlantıları engelleyebilir.
+
+- [Wi-Fi 912](../../overlay/package/kernel/mt76/patches/912-mt7603-bound-tx-cleanup.patch) MT7603 gönderim kuyruğunun temizliğini normal çalışmada kilit başına 64 girişle, çağrı başına bir halka boyuyla sınırlar. 256 girişli halkaya sürekli yeni iş eklenen testte RC.8 tek kilit altında 1024 işlem yaptı. Yama aynı işleri dört çağrıda tamamladı. Sıfırlama sırasında kuyruğun boşaltılması değişmedi.
+
 ## Doğrulama ve sonraki olay
 
 Linux 6.18.39 üzerinde 32 bit büyük uçlu MIPS32r2 SMP yapılandırması ve Clang ile `econet-eth.o` uyarısız derlendi. RC.8 DSL OpenWrt imajı derlenip `paketle.sh` / `verify_build.py` kontrollerinden geçti ve bir VC220-G3u v2 üzerinde ayarlar korunarak açıldı; cihazda uzun süreli 5 GHz yük testi henüz yapılmadı. Hazırlanmış sürücü dizinleriyle depo kökünden testler tekrarlanabilir.
@@ -82,6 +92,7 @@ Linux 6.18.39 üzerinde 32 bit büyük uçlu MIPS32r2 SMP yapılandırması ve C
 sh tests/test_qdma.sh "$ECONET_DIR"
 sh tests/test_qdma_refill.sh "$ECONET_DIR"
 sh tests/test_mt76_dma_opt.sh "$MT76_DIR"
+sh tests/test_mt76_stations.sh "$MT76_DIR"
 python3 -B tests/test_mt76_reload.py "$MT76_DIR"
 ```
 

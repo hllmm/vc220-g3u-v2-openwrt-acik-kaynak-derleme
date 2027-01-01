@@ -54,6 +54,9 @@ if [[ -f "$tree/package/kernel/econet-eth/patches/14-econet-eth-recheck-bridge-o
     mt76_dirs=("$(dirname "$kernel_dir")"/mt76-*)
     [[ ${#mt76_dirs[@]} -eq 1 && -d "${mt76_dirs[0]}" ]]
     python3 -B "$root/tests/test_mt76_reload.py" "${mt76_dirs[0]}"
+    if [[ -f "$tree/package/kernel/mt76/patches/911-mt76-bound-mt7603-poll-and-release-failed-wcid.patch" ]]; then
+        sh "$root/tests/test_mt76_stations.sh" "${mt76_dirs[0]}"
+    fi
     if [[ -f "$tree/package/kernel/mt76/patches/909-mt76-mips-dma-fastpath-and-tx-cleanup-batch.patch" ]]; then
         sh "$root/tests/test_mt76_dma_opt.sh" "${mt76_dirs[0]}"
     fi
@@ -88,6 +91,10 @@ fi
 if [[ -f "$tree/package/kernel/mt76/patches/910-mt7663-bound-tx-cleanup-and-rx-work.patch" ]]; then
     out="$root/cikti/rc8-queues/$variant"
     name="vc220-g3u-v2-v0.1.0-rc.8-dual-vpe-$variant"
+fi
+if [[ -f "$tree/package/kernel/mt76/patches/911-mt76-bound-mt7603-poll-and-release-failed-wcid.patch" ]]; then
+    out="$root/cikti/rc9-dev/$variant"
+    name="vc220-g3u-v2-v0.1.0-rc.9-dev-dual-vpe-$variant"
 fi
 if [[ $variant == dsl ]]; then
     cmp "$root/overlay/package/kernel/ecnt-dmt-612/ecnt_dmt_wrapper.c" \

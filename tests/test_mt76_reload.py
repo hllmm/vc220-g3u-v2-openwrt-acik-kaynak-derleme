@@ -88,6 +88,7 @@ static int test_poll(int scenario) {
     init(&list);
     init(&wcid->poll_list);
     /* publish */
+    assert(visible == wcid);
     if (scenario != 0) publish(wcid);
     remove_on_check = scenario == 1;
     if (scenario == 2) visible = NULL;

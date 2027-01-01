@@ -49,10 +49,11 @@ union irq_bit { int index; };
 #define IRQ_PURPOSE(t,s,i) ((union en75_irq_purpose){(i)})
 #define en751221_irq_bit(p) ((union irq_bit){(p).index})
 #define en75_qdma_set_irqmask(q,b,x) ((void)(b))
-#define napi_schedule(n) ((void)0)
+static int scheduled;
+#define napi_schedule(n) (++scheduled)
 struct napi_struct { int complete; };
 #define napi_complete(n) (++(n)->complete)
-#define napi_complete_done(n,d) (assert(processed),napi_complete(n))
+#define napi_complete_done(n,d) (assert(processed == (d)),napi_complete(n))
 struct netdev_queue { int sent, bytes, packets, calls, stopped, wakes; };
 struct sk_buff { struct netdev_queue *dev; int len, freed; };
 union desc_msg { u32 raw[4]; };
@@ -151,6 +152,13 @@ int main(void)
     processed=0; available=3;
     assert(en75_qdma_rx_napi_poll(&rx.napi,128)==3 && processed==3 && rx.napi.complete==1);
     assert(ppe.wifi.down==131 && ppe.wifi.poll_commits==2);
+    processed=0; rx.next_rx=4; rx.cpu_i=2;
+    chain.rx_hwi=UINT32_MAX;
+    assert(!en75_qdma_rx_napi_poll(&rx.napi,128) && !scheduled);
+    chain.rx_hwi=3; /* unposted gap */
+    assert(!en75_qdma_rx_napi_poll(&rx.napi,128) && !scheduled);
+    chain.rx_hwi=1; /* valid wrap after completion */
+    assert(!en75_qdma_rx_napi_poll(&rx.napi,128) && scheduled==1);
     done->qdma=&dma; done->size=N; done->regs=&regs;
     q->ndesc=N; q->freelist_tail=N-1; q->qchain_regs=&chain;
     for (int i=0;i<N;i++) {

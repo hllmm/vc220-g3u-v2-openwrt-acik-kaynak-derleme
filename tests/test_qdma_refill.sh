@@ -1,5 +1,5 @@
 #!/bin/sh
-# Exercise the built driver before and after patch 15 on a temporary copy.
+# Exercise the driver before and after patches 15 and 23 on a temporary copy.
 set -eu
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 base=$(realpath "$1")
@@ -11,6 +11,8 @@ fix="$here/../overlay/package/kernel/econet-eth/patches/15-econet-eth-qdma-rx-re
 direct="$here/../overlay/package/kernel/econet-eth/patches/16-econet-eth-whnat-direct-tx.patch"
 opt="$here/../overlay/package/kernel/econet-eth/patches/17-econet-eth-whnat-hotpath-opt.patch"
 txbatch="$here/../overlay/package/kernel/econet-eth/patches/18-econet-eth-tx-batch-vdsl-and-ipv6-whnat.patch"
+cursor="$here/../overlay/package/kernel/econet-eth/patches/23-econet-eth-check-rx-dma-window.patch"
+patch -R -s --batch --fuzz=0 -p1 < "$cursor"
 # Isolate econet_qdma.c from multi-file patches and undo them before 15.
 sed -n '/^--- a\/econet_qdma.c$/,/^--- a\/econet_whnat.c$/{ /^--- a\/econet_whnat.c$/!p; }' "$direct" > direct.patch
 sed -n '/^--- a\/econet_qdma.c$/,/^--- a\/econet_whnat.c$/{ /^--- a\/econet_whnat.c$/!p; }' "$opt" > opt.patch
@@ -144,19 +146,41 @@ int main(int argc, char **argv) {
     /* Zero-grant OOM on a new arrival also avoids spurious rx_cpui write. */
     regs.rx_hwi=4; grants=0; cpui_writes=0;
     assert(process(&q,1)==1 && cpui_writes==0 && q.next_rx==4 && regs.rx_cpui==2);
+    /* An impossible cursor must not cause even one buffer handoff. */
+    regs.rx_hwi=UINT32_MAX;
+    b=(struct en75_whnat_batch){};
+    assert(process(&q,2*N)==(fixed==2?0:2*N));
+    printf("invalid cursor, patch 23 %s: delivered=%d duplicates=%d\n",
+           fixed==2?"on":"off", b.deliveries, b.duplicates);
+    if (fixed==1) { assert(b.duplicates>0); return 0; }
+    assert(!b.duplicates && !b.deliveries && !cpui_writes && q.next_rx==4);
+    regs.rx_hwi=3; /* wraps into the still unposted slot */
+    assert(!process(&q,N) && !b.deliveries && q.next_rx==4);
+    regs.rx_hwi=5; grants=N;
+    assert(process(&q,N)==1 && b.deliveries==1 && !b.duplicates);
+#if FASTPATH == 2
+    for (int next=0;next<N;next++)
+        for (int last=0;last<N;last++)
+            for (int hw=0;hw<=N;hw++)
+                assert(en75_rx_cursor_valid(next,last,N,hw) ==
+                       (hw<N && (hw+N-next)%N <= (last+N-next)%N));
+#endif
     puts("Ring wrap with delayed refill, new arrivals, split budgets and empty-refill MMIO skip OK");
 }
 EOF
-for fixed in 0 1; do
+for fixed in 0 1 2; do
     if [ "$fixed" = 1 ]; then
         patch -s --batch --fuzz=0 -p1 < "$fix"
         patch -s --batch --fuzz=0 -p1 < direct.patch
         patch -s --batch --fuzz=0 -p1 < opt.patch
         patch -s --batch --fuzz=0 -p1 < txbatch.patch
+    elif [ "$fixed" = 2 ]; then
+        patch -s --batch --fuzz=0 -p1 < "$cursor"
         cmp econet_qdma.c "$base/econet_qdma.c"
     fi
     sed -n '/^static inline u32 en75_ring_next(/,/^}/p
             /^static inline u32 en75_ring_prev(/,/^}/p
+            /^static inline bool en75_rx_cursor_valid(/,/^}/p
             /^static .* en75_fill_rx_queue(/,/^}/p
             /^static int en75_qdma_rx_process(/,/^}/p' econet_qdma.c > tested.h
     cc -DFASTPATH="$fixed" -std=gnu11 -O2 -Wall -Werror check.c -o check

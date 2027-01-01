@@ -1,0 +1,37 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] irqchip/mips-cpu: add execution hazard barrier before evpe()
+
+In mips_mt_cpu_irq_startup(), mips_mt_cpu_irq_ack(), and mips_mt_send_ipi(),
+CP0 Cause is modified via mtc0/mttc0 while sibling VPEs are halted by dvpe().
+__raw_evpe() emits ehb only after evpe, leaving no execution hazard barrier
+between the CP0 Cause update and resuming the sibling VPE.
+
+Insert ehb() before evpe() in all three MIPS MT IPI paths so the Cause
+register update completes architecturally before the peer VPE resumes.
+
+--- a/drivers/irqchip/irq-mips-cpu.c
++++ b/drivers/irqchip/irq-mips-cpu.c
+@@ -69,6 +69,7 @@ static unsigned int mips_mt_cpu_irq_star
+ 	unsigned int vpflags = dvpe();
+ 
+ 	clear_c0_cause(C_SW0 << d->hwirq);
++	ehb();
+ 	evpe(vpflags);
+ 	unmask_mips_irq(d);
+ 	return 0;
+@@ -82,6 +83,7 @@ static void mips_mt_cpu_irq_ack(struct i
+ {
+ 	unsigned int vpflags = dvpe();
+ 	clear_c0_cause(C_SW0 << d->hwirq);
++	ehb();
+ 	evpe(vpflags);
+ 	mask_mips_irq(d);
+ }
+@@ -102,6 +104,7 @@ static void mips_mt_send_ipi(struct irq_
+ 	vpflags = dvpe();
+ 	settc(cpu_vpe_id(&cpu_data[cpu]));
+ 	write_vpe_c0_cause(read_vpe_c0_cause() | (C_SW0 << hwirq));
++	ehb();
+ 	evpe(vpflags);
+ 
+ 	local_irq_restore(flags);

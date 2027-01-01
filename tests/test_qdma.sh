@@ -25,6 +25,7 @@ fi
 sed -n '
 /^#define EN75_RX_HEADROOM/,/^#define EN75_RX_ALIGN/p
 /^static inline u32 en75_ring_next(/,/^}/p
+/^static inline bool en75_rx_cursor_valid(/,/^}/p
 /^static int en75_qdma_rx_napi_poll(/,/^}/p
 /^struct en75_bql {/,/^bool en75_whnat_qdma_ready(/{ /^bool en75_whnat_qdma_ready(/!p; }
 ' "$dir/econet_qdma.c" > "$work/path.h"

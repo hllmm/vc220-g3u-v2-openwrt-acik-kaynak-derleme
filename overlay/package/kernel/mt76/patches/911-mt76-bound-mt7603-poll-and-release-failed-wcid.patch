@@ -1,0 +1,122 @@
+Subject: [PATCH] wifi: mt76: bound mt7603 station polling and unwind mt7615 add
+
+A stream of TX reports can repopulate the mt7603 poll list faster than
+one poll can drain it. Snapshot the list and skip stale stations.
+On mt7615/mt7663, unwind failed station adds before the unpublished
+WCID becomes permanently unavailable.
+
+--- a/mt7603/mac.c
++++ b/mt7603/mac.c
+@@ -413,6 +413,7 @@
+ 	};
+ 	struct ieee80211_sta *sta;
+ 	struct mt7603_sta *msta;
++	LIST_HEAD(pending);
+ 	u32 total_airtime = 0;
+ 	u32 airtime[4];
+ 	u32 addr;
+@@ -420,18 +421,33 @@
+ 
+ 	rcu_read_lock();
+ 
++	/* TX status can requeue the same WCID on the other CPU. Process
++	 * only the stations pending at entry. Removal also takes this lock.
++	 */
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	list_splice_init(&dev->mt76.sta_poll_list, &pending);
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++
+ 	while (1) {
+ 		bool clear = false;
+ 
+ 		spin_lock_bh(&dev->mt76.sta_poll_lock);
+-		if (list_empty(&dev->mt76.sta_poll_list)) {
++		if (list_empty(&pending)) {
++			bool again = !list_empty(&dev->mt76.sta_poll_list);
++
+ 			spin_unlock_bh(&dev->mt76.sta_poll_lock);
++			if (again)
++				napi_schedule(&dev->mt76.tx_napi);
+ 			break;
+ 		}
+ 
+-		msta = list_first_entry(&dev->mt76.sta_poll_list,
++		msta = list_first_entry(&pending,
+ 					struct mt7603_sta, wcid.poll_list);
+ 		list_del_init(&msta->wcid.poll_list);
++		if (mt76_wcid_ptr(dev, msta->wcid.idx) != &msta->wcid) {
++			spin_unlock_bh(&dev->mt76.sta_poll_lock);
++			continue;
++		}
+ 		spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 
+ 		addr = mt7603_wtbl4_addr(msta->wcid.idx);
+--- a/mt7603/dma.c
++++ b/mt7603/dma.c
+@@ -159,14 +159,18 @@
+ 	for (i = MT_TXQ_PSD; i >= 0; i--)
+ 		mt76_queue_tx_cleanup(dev, dev->mphy.q_tx[i], false);
+ 
+-	if (napi_complete_done(napi, 0))
++	/* Serialize station accounting under NAPI ownership. A requeue
++	 * during the snapshot sets MISSED for the next bounded poll.
++	 */
++	if (budget)
++		mt7603_mac_sta_poll(dev);
++
++	if (budget && napi_complete_done(napi, 0))
+ 		mt7603_irq_enable(dev, MT_INT_TX_DONE_ALL);
+ 
+ 	mt76_queue_tx_cleanup(dev, dev->mt76.q_mcu[MT_MCUQ_WM], false);
+ 	for (i = MT_TXQ_PSD; i >= 0; i--)
+ 		mt76_queue_tx_cleanup(dev, dev->mphy.q_tx[i], false);
+-
+-	mt7603_mac_sta_poll(dev);
+ 
+ 	mt76_worker_schedule(&dev->mt76.tx_worker);
+ 
+--- a/mt7615/main.c
++++ b/mt7615/main.c
+@@ -653,6 +653,7 @@
+ 	struct mt7615_sta *msta = (struct mt7615_sta *)sta->drv_priv;
+ 	struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
+ 	struct mt7615_phy *phy;
++	bool bss_added = false;
+ 	int idx, err;
+ 
+ 	idx = mt76_wcid_alloc(dev->mt76.wcid_mask, MT7615_WTBL_STA - 1);
+@@ -668,22 +669,28 @@
+ 	phy = mvif->mt76.band_idx ? mt7615_ext_phy(dev) : &dev->phy;
+ 	err = mt76_connac_pm_wake(phy->mt76, &dev->pm);
+ 	if (err)
+-		return err;
++		goto free_wcid;
+ 
+ 	if (vif->type == NL80211_IFTYPE_STATION && !sta->tdls) {
+ 		err = mt7615_mcu_add_bss_info(phy, vif, sta, true);
+ 		if (err)
+-			return err;
++			goto out_pm;
++		bss_added = true;
+ 	}
+ 
+ 	mt7615_mac_wtbl_update(dev, idx,
+ 			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+ 	err = mt7615_mcu_sta_add(&dev->phy, vif, sta, true);
+-	if (err)
+-		return err;
+-
++	if (err && bss_added)
++		mt7615_mcu_add_bss_info(phy, vif, sta, false);
++
++out_pm:
+ 	mt76_connac_power_save_sched(phy->mt76, &dev->pm);
+-
++	if (!err)
++		return 0;
++free_wcid:
++	/* mt76_sta_add() does not publish or remove a failed station. */
++	mt76_wcid_mask_clear(dev->mt76.wcid_mask, idx);
+ 	return err;
+ }
+ EXPORT_SYMBOL_GPL(mt7615_mac_sta_add);

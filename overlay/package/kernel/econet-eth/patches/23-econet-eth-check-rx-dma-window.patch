@@ -1,0 +1,74 @@
+Subject: [PATCH] net: econet: validate RX DMA progress before consuming buffers
+
+Reject an impossible cursor before handing any pages to the stack.
+Use the same check for immediate NAPI rescheduling. Leave the existing
+periodic retry and the normal ring wrap and refill paths intact.
+
+--- a/econet_qdma.c
++++ b/econet_qdma.c
+@@ -352,6 +352,19 @@
+ 	page_pool_put_full_page(q->page_pool, page, false);
+ }
+ 
++/* RX HWI points to the next descriptor. The DMA engine must not
++ * advance past the last buffer published by the CPU, including when
++ * allocation pressure leaves a gap in the posted ring.
++ */
++static inline bool en75_rx_cursor_valid(u32 next, u32 last, u32 ndesc, u32 hw)
++{
++	if (unlikely(hw >= ndesc))
++		return false;
++
++	return next <= last ? hw >= next && hw <= last :
++			      hw >= next || hw <= last;
++}
++
+ static int en75_qdma_rx_process(struct en75_q_rx *q, int budget,
+ 				struct en75_whnat_poll_stats *wst)
+ {
+@@ -366,6 +379,12 @@
+ 	 * WHNAT path must never be consumed a second time.
+ 	 */
+ 	cpu_i = q->next_rx;
++	if (unlikely(!en75_rx_cursor_valid(cpu_i, q->cpu_i, ndesc, hardware_i))) {
++		dev_warn_ratelimited(q->qdma->dev,
++				     "QDMA RX invalid cursor %u (next %u, last %u, size %u)\n",
++				     hardware_i, cpu_i, q->cpu_i, ndesc);
++		return 0;
++	}
+ 
+ 	for (done = 0; done < budget && cpu_i != hardware_i; done++) {
+ 		en75_qdma_rx_process_one(q, cpu_i, dir, wst);
+@@ -496,7 +515,7 @@
+ 	struct en75_qdma *qdma = q->qdma;
+ 	struct en75_whnat_poll_stats wst = {};
+ 	int cur, done = 0;
+-	u32 next;
++	u32 next, last, ndesc;
+ 
+ 	if (unlikely(!budget))
+ 		return 0;
+@@ -510,17 +529,21 @@
+ 		en75_whnat_stats_commit(qdma->eth->ppe, &wst);
+ 
+ 	next = q->next_rx;
++	last = q->cpu_i;
++	ndesc = q->ndesc;
+ 	if (done < budget && napi_complete_done(napi, done)) {
+ 		union en75_irq_purpose purpose;
+ 		union irq_bit b;
+-		
++		u32 hw;
++
+ 		purpose = IRQ_PURPOSE(DONE, RX, q - &qdma->q_rx[0]);
+ 		b = en751221_irq_bit(purpose);
+ 		en75_qdma_set_irqmask(qdma, b, true);
+ 		/* The periodic RX kick retries a partial refill.  Only
+ 		 * reschedule immediately for new packets.
+ 		 */
+-		if (next != en75_rreg(&q->qchain_regs->rx_hwi))
++		hw = en75_rreg(&q->qchain_regs->rx_hwi);
++		if (next != hw && en75_rx_cursor_valid(next, last, ndesc, hw))
+ 			napi_schedule(napi);
+ 	}
+ 

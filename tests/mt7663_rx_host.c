@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 
 typedef unsigned int u32, __le32;
@@ -48,7 +49,7 @@ static struct sk_buff skb_buf;
 #define mt76_queue_is_wed_rro(q) false
 #define mt76_queue_is_wed_rro_rxdmad_c(q) false
 #define Q_READ(q, field) 0
-#define PTR_ERR(p) ((long)(p))
+#define PTR_ERR(p) ((intptr_t)(p))
 #define SKB_WITH_OVERHEAD(size) (size)
 #define dev_kfree_skb(skb) assert(0)
 #define mt76_add_fragment(...) assert(0)

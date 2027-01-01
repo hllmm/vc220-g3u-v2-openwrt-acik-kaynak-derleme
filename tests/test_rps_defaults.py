@@ -13,7 +13,7 @@ uci() {
         '-q batch') cat >/dev/null ;;
         '-q get network.@globals[0]') cat globals ;;
         '-q get network.@globals[0].packet_steering') cat prior ;;
-        'set network.@globals[0].packet_steering=2'|'commit network') echo "$*" ;;
+        'set network.@globals[0].packet_steering=0'|'commit network') echo "$*" ;;
         *) exit 90 ;;
     esac
 }
@@ -38,7 +38,7 @@ class RpsDefaults(unittest.TestCase):
 
     def test_two_vpes(self):
         self.assertEqual(self.check_defaults(), [
-            'set network.@globals[0].packet_steering=2', 'commit network'])
+            'set network.@globals[0].packet_steering=0', 'commit network'])
 
     def test_preserve_settings(self):
         for prior in ('0', '1', '2'):

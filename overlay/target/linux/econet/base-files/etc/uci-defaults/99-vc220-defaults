@@ -1,8 +1,9 @@
-# OpenWrt mode 2 selects both VPEs. Keep explicit settings across sysupgrade.
+# Disable RPS on dual-VPE EN751221 (34Kc VEIC); unset still enables RPS in OpenWrt.
+# Keep explicit settings across sysupgrade.
 if [ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = tplink,vc220-g3u-v2 ] &&
    [ "$(cat /sys/devices/system/cpu/online 2>/dev/null)" = 0-1 ] &&
    [ "$(uci -q get 'network.@globals[0]')" = globals ] &&
    ! uci -q get 'network.@globals[0].packet_steering' >/dev/null; then
-	uci set 'network.@globals[0].packet_steering=2' && uci commit network || exit 1
+	uci set 'network.@globals[0].packet_steering=0' && uci commit network || exit 1
 fi
 exit 0

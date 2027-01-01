@@ -1,0 +1,24 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] irqchip/econet-en751221: use irqsave raw spinlock in econet_wreg()
+
+econet_wreg() previously used guard(raw_spinlock)(&irq_lock), relying on all
+callers to have local IRQs disabled. Use guard(raw_spinlock_irqsave)(&irq_lock)
+so any caller (including init paths or future callers) is protected against
+local IRQ re-entrancy on irq_lock.
+
+--- a/drivers/irqchip/irq-econet-en751221.c
++++ b/drivers/irqchip/irq-econet-en751221.c
+@@ -61,12 +61,11 @@ static struct {
+ 
+ static DEFINE_RAW_SPINLOCK(irq_lock);
+ 
+-/* IRQs must be disabled */
+ static void econet_wreg(u32 reg, u32 val, u32 mask)
+ {
+ 	u32 v;
+ 
+-	guard(raw_spinlock)(&irq_lock);
++	guard(raw_spinlock_irqsave)(&irq_lock);
+ 
+ 	v = ioread32(econet_intc.membase + reg);
+ 	v &= ~mask;

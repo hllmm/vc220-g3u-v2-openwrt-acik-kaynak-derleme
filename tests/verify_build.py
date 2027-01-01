@@ -158,7 +158,7 @@ with tempfile.TemporaryDirectory() as temp:
     defaults = 'etc/uci-defaults/99-vc220-defaults'
     for p in ('sbin/vc220-wan','lib/upgrade/platform.sh','etc/board.d/02_network',defaults):
         assert extract('-cat',p)==(ow/'target/linux/econet/base-files'/p).read_bytes(),p
-    assert b'network.@globals[0].packet_steering=2' in extract('-cat',defaults)
+    assert b'network.@globals[0].packet_steering=0' in extract('-cat',defaults)
     whnat = (ow/'package/kernel/econet-eth/patches/09-econet-eth-whnat.patch').is_file()
     rc3 = (ow/'package/kernel/econet-eth/patches/10-econet-eth-bql.patch').is_file()
     if rc3:
@@ -187,6 +187,11 @@ with tempfile.TemporaryDirectory() as temp:
     rc6_reload = (ow/'package/kernel/mt76/patches/908-mt7663-keep-confirmed-control-channel-on-late-update.patch').is_file()
     rc7 = (ow/'package/kernel/econet-eth/patches/20-econet-eth-whnat-ipv6-guard.patch').is_file()
     rc8 = (ow/'package/kernel/mt76/patches/910-mt7663-bound-tx-cleanup-and-rx-work.patch').is_file()
+    rc9_dev = (ow/'package/kernel/mt76/patches/911-mt76-bound-mt7603-poll-and-release-failed-wcid.patch').is_file()
+    assert rc9_dev == (ow/'package/kernel/econet-eth/patches/23-econet-eth-check-rx-dma-window.patch').is_file()
+    assert rc9_dev == (ow/'package/kernel/mt76/patches/912-mt7603-bound-tx-cleanup.patch').is_file()
+    if rc9_dev:
+        assert rc8
     if rc8:
         assert rc7
         for patch in ('21-econet-eth-apply-rx-defer-to-live-napi.patch',
@@ -215,6 +220,7 @@ with tempfile.TemporaryDirectory() as temp:
         if rc7:
             performance.append('etc/vc220-release')
             assert extract('-cat', 'etc/vc220-release').strip() == (
+                b'v0.1.0-rc.9-dev' if rc9_dev else
                 b'v0.1.0-rc.8' if rc8 else b'v0.1.0-rc.7')
             sysctl = extract('-cat', 'etc/sysctl.d/99-vc220.conf')
             configs = sorted(p for p in files if p.startswith('etc/sysctl.d/') and p.endswith('.conf'))

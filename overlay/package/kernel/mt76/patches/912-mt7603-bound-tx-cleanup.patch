@@ -1,0 +1,26 @@
+Subject: [PATCH] wifi: mt76: bound MT7603 TX cleanup under concurrent refill
+
+As with MT7663, avoid chasing a moving DMA index indefinitely while
+holding cleanup_lock. MT7603 runs another cleanup after enabling TX
+interrupts. Keep reset and teardown flushes unchanged.
+
+--- a/dma.c
++++ b/dma.c
+@@ -419,7 +419,7 @@
+ mt76_dma_tx_cleanup(struct mt76_dev *dev, struct mt76_queue *q, bool flush)
+ {
+ 	struct mt76_queue_entry entry;
+-	bool bounded = !flush && is_mt7663(dev);
++	bool bounded = !flush && (is_mt7663(dev) || mt76_chip(dev) == 0x7603);
+ 	int last, tail, done = 0;
+ 	int remaining, batch;
+ 
+@@ -430,7 +430,7 @@
+ 		return;
+ 
+ 	/* One ring covers every completion already pending on entry.
+-	 * Later MT7663 submissions have their own TX-free or MCU IRQ.
++	 * Later submissions have their own TX-done, TX-free or MCU IRQ.
+ 	 * Never carry a cached cursor across competing cleaners.
+ 	 */
+ 	remaining = q->ndesc;
