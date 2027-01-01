@@ -127,10 +127,10 @@ struct mt76_dev {
 #define mt76_chip(dev) ((dev)->chip)
 
 static int q_lock_held, cleanup_lock_held, snapshot_lock;
-static int q_locks, cleanup_locks, dma_idx_reads, sync_calls, kick_calls;
+static int q_locks, snapshot_locks, cleanup_locks, dma_idx_reads, sync_calls, kick_calls;
 static int wake_calls, cleaned_idx_calls, npu_calls, put_txwi_calls, warn_calls;
 static int skb_complete_calls, skb_seen_queued, skb_seen_tail;
-static int hw_dma_idx, hw_dma_idx_next, inject_more_on_reread;
+static int hw_dma_idx, hw_dma_idx_next, inject_more_on_reread, inject_more_at_clean;
 static int hw_cpu_idx_override = -1, publish_after_dma_read = -1;
 static int more_batches, window, max_window, competitor;
 static struct mt76_queue *active_q;
@@ -148,9 +148,8 @@ static void spin_unlock_bh(int *l) {
     if (active_q && l == &active_q->lock) {
         q_lock_held = 0;
         if (snapshot_lock) {
-            /* Keep the historical counter measuring reclaim locks only. */
             snapshot_lock = 0;
-            q_locks--;
+            snapshot_locks++;
             return;
         }
         if (more_batches && !active_q->queued) {
@@ -208,6 +207,12 @@ static void mt76_dma_tx_cleanup_idx(struct mt76_dev *dev, struct mt76_queue *q,
     memset(&q->entry[idx], 0, sizeof(*e));
     cleaned_idx_calls++;
     window++;
+    if (inject_more_at_clean && cleaned_idx_calls == inject_more_at_clean) {
+        /* Simulate producer enqueueing 3 more descriptors on the other VPE while draining. */
+        q->queued += 3;
+        hw_dma_idx = hw_dma_idx_next;
+        inject_more_at_clean = 0;
+    }
 }
 static void mt76_npu_txdesc_cleanup(struct mt76_queue *q, int idx) {
     (void)q; (void)idx;
@@ -249,10 +254,10 @@ static void fake_tx_complete_skb(struct mt76_dev *dev, struct mt76_queue_entry *
 #include "before.h"
 
 static void reset_counters(void) {
-    q_locks = cleanup_locks = dma_idx_reads = sync_calls = kick_calls = 0;
+    q_locks = snapshot_locks = cleanup_locks = dma_idx_reads = sync_calls = kick_calls = 0;
     wake_calls = cleaned_idx_calls = npu_calls = put_txwi_calls = warn_calls = 0;
     skb_complete_calls = skb_seen_queued = skb_seen_tail = 0;
-    inject_more_on_reread = 0;
+    inject_more_on_reread = inject_more_at_clean = 0;
     hw_cpu_idx_override = publish_after_dma_read = -1;
     more_batches = window = max_window = competitor = 0;
 }
@@ -293,8 +298,9 @@ static int test_mt7663_cursor(struct mt76_dev *dev) {
         hw_dma_idx = c->cursor;
         hw_dma_idx_next = c->refresh;
         hw_cpu_idx_override = c->posted;
-        /* A producer tries to publish while an initial cursor is sampled. */
-        if (strcmp(c->name, "initial beyond posted") == 0)
+        /* A producer tries to publish while a cursor is sampled. */
+        if (strcmp(c->name, "initial beyond posted") == 0 ||
+            strcmp(c->name, "refreshed beyond posted") == 0)
             publish_after_dma_read = 1;
         inject_more_on_reread = c->reread;
         mt76_dma_tx_cleanup(dev, &q, false);
@@ -340,22 +346,26 @@ int main(void) {
     reset_counters();
     q.queued = 0; q.tail = 5;
     mt76_dma_tx_cleanup(&dev, &q, false);
-    assert(cleanup_locks == 0 && q_locks == 0 && dma_idx_reads == 0 && wake_calls == 0);
+    assert(cleanup_locks == 0 && q_locks == 0 && snapshot_locks == 0 && dma_idx_reads == 0 && wake_calls == 0);
 
-    /* 3. 32-frame token burst (!entry.skb) wrapping across ring end -> 1 q->lock */
+    /* 3. 32-frame token burst (!entry.skb) wrapping across ring end -> 1 reclaim lock, no empty refresh */
     reset_counters();
     q.tail = 50; q.queued = 32; hw_dma_idx = (50 + 32) % 64; /* 18 */
     mt76_dma_tx_cleanup(&dev, &q, false);
-    assert(cleanup_locks == 1 && q_locks == 1);
+    assert(cleanup_locks == 1 && (q_locks - snapshot_locks) == 1);
+    assert(snapshot_locks == (getenv("VC220_MT76_LEGACY") ? 0 : 1));
+    assert(dma_idx_reads == 1);
     assert(cleaned_idx_calls == 32 && npu_calls == 32);
     assert(q.tail == 18 && q.queued == 0 && wake_calls == 1);
     assert(!q_lock_held && !cleanup_lock_held);
 
-    /* 4. 40-frame token burst -> 2 q->lock windows (32 + 8) */
+    /* 4. 40-frame token burst -> 2 reclaim lock windows (32 + 8), no empty refresh */
     reset_counters();
     q.tail = 0; q.queued = 40; hw_dma_idx = 40;
     mt76_dma_tx_cleanup(&dev, &q, false);
-    assert(cleanup_locks == 1 && q_locks == 2);
+    assert(cleanup_locks == 1 && (q_locks - snapshot_locks) == 2);
+    assert(snapshot_locks == (getenv("VC220_MT76_LEGACY") ? 0 : 1));
+    assert(dma_idx_reads == 1);
     assert(cleaned_idx_calls == 40 && q.tail == 40 && q.queued == 0);
 
     /* 5. Mixed: 5 token frames, 1 skb frame, 4 token frames (with txwi free on mt7603) */
@@ -368,7 +378,7 @@ int main(void) {
     q.entry[(60 + 5) % 64].txwi = &txwi;
     mt76_dma_tx_cleanup(&dev, &q, false);
     assert(skb_complete_calls == 1 && skb_seen_queued == 5 && skb_seen_tail == 1);
-    assert(put_txwi_calls == 1 && q_locks == 3 && q.tail == 6 && q.queued == 0);
+    assert(put_txwi_calls == 1 && q_locks == 3 && snapshot_locks == 0 && q.tail == 6 && q.queued == 0);
 
     /* 6. Concurrent producer adds 3 frames before dma_idx re-read */
     reset_counters();
@@ -376,9 +386,11 @@ int main(void) {
     dev.chip = 0x7663;
     dev.mt7663 = true;
     q.tail = 10; q.queued = 4; hw_dma_idx = 14; hw_dma_idx_next = 17;
-    inject_more_on_reread = 1;
+    inject_more_at_clean = 2;
     mt76_dma_tx_cleanup(&dev, &q, false);
-    assert(cleaned_idx_calls == 7 && q.tail == 17 && q.queued == 0 && q_locks == 1);
+    assert(cleaned_idx_calls == 7 && q.tail == 17 && q.queued == 0);
+    assert((q_locks - snapshot_locks) == 1 && dma_idx_reads == 2);
+    assert(snapshot_locks == (getenv("VC220_MT76_LEGACY") ? 0 : 2));
 
     /* 7. flush=true runs sync + kick even when queue is empty */
     reset_counters();
@@ -421,12 +433,12 @@ int main(void) {
             assert(cleaned_idx_calls == 32 * batches && npu_calls == cleaned_idx_calls);
             assert(q.tail == (496 + 32 * batches) % 512 && wake_calls == 1);
             assert(cleanup_locks == (old ? 1 : (batches + 1) / 2));
-            assert(q_locks == (patch == 908 ? 32 : 1) * batches);
+            assert((q_locks - snapshot_locks) == (patch == 908 ? 32 : 1) * batches);
             assert(max_window == (old ? batches * 32 : batches == 1 ? 32 : 64));
             assert(!skb_complete_calls && !put_txwi_calls);
             if (batches == 32 || batches == 128)
-                printf("patch=%d descriptors=%d calls=%d max_per_lock=%d q_locks=%d\n",
-                       patch, cleaned_idx_calls, calls, max_window, q_locks);
+                printf("patch=%d descriptors=%d calls=%d max_per_lock=%d q_locks=%d snapshot_locks=%d\n",
+                       patch, cleaned_idx_calls, calls, max_window, q_locks, snapshot_locks);
         }
     }
 
