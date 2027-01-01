@@ -32,7 +32,7 @@ sed -n '
 /^void mt76_queue_tx_complete(/,/^}/p
 ' "$dir/tx.c" >> "$work/mt76_opt.h"
 
-sed -n '/^static bool mt76_dma_tx_valid_idx(/,/^}/p' "$dir/dma.c" >> "$work/mt76_opt.h"
+sed -n '/^static bool mt76_dma_tx_read_idx(/,/^}/p' "$dir/dma.c" >> "$work/mt76_opt.h"
 
 sed -n '
 /^static void$/{
@@ -126,12 +126,12 @@ struct mt76_dev {
 #define is_mt7663(dev) ((dev)->mt7663)
 #define mt76_chip(dev) ((dev)->chip)
 
-static int q_lock_held, cleanup_lock_held;
+static int q_lock_held, cleanup_lock_held, snapshot_lock;
 static int q_locks, cleanup_locks, dma_idx_reads, sync_calls, kick_calls;
 static int wake_calls, cleaned_idx_calls, npu_calls, put_txwi_calls, warn_calls;
 static int skb_complete_calls, skb_seen_queued, skb_seen_tail;
 static int hw_dma_idx, hw_dma_idx_next, inject_more_on_reread;
-static int hw_cpu_idx_override = -1;
+static int hw_cpu_idx_override = -1, publish_after_dma_read = -1;
 static int more_batches, window, max_window, competitor;
 static struct mt76_queue *active_q;
 static struct sk_buff *refill_skb;
@@ -147,6 +147,12 @@ static void spin_unlock_bh(int *l) {
     *l = 0;
     if (active_q && l == &active_q->lock) {
         q_lock_held = 0;
+        if (snapshot_lock) {
+            /* Keep the historical counter measuring reclaim locks only. */
+            snapshot_lock = 0;
+            q_locks--;
+            return;
+        }
         if (more_batches && !active_q->queued) {
             assert(active_q->tail == hw_dma_idx);
             if (refill_skb)
@@ -172,18 +178,21 @@ static void spin_unlock_bh(int *l) {
 }
 
 static int Q_READ_dma_idx(struct mt76_queue *q) {
-    assert(cleanup_lock_held && !q_lock_held);
+    assert(cleanup_lock_held);
+    snapshot_lock = q_lock_held;
     dma_idx_reads++;
     if (inject_more_on_reread && dma_idx_reads == 2) {
-        /* Simulate producer adding 3 more descriptors on the other VPE */
+        /* The second snapshot observes an earlier three-descriptor enqueue. */
         q->queued += 3;
         hw_dma_idx = hw_dma_idx_next;
         inject_more_on_reread = 0;
     }
+    if (!q_lock_held && publish_after_dma_read >= 0)
+        hw_cpu_idx_override = publish_after_dma_read;
     return hw_dma_idx;
 }
 static int __attribute__((unused)) Q_READ_cpu_idx(struct mt76_queue *q) {
-    assert(cleanup_lock_held && !q_lock_held);
+    assert(cleanup_lock_held && q_lock_held && snapshot_lock);
     if (hw_cpu_idx_override >= 0)
         return hw_cpu_idx_override;
     return (q->tail + q->queued) % q->ndesc;
@@ -244,7 +253,7 @@ static void reset_counters(void) {
     wake_calls = cleaned_idx_calls = npu_calls = put_txwi_calls = warn_calls = 0;
     skb_complete_calls = skb_seen_queued = skb_seen_tail = 0;
     inject_more_on_reread = 0;
-    hw_cpu_idx_override = -1;
+    hw_cpu_idx_override = publish_after_dma_read = -1;
     more_batches = window = max_window = competitor = 0;
 }
 
@@ -284,6 +293,9 @@ static int test_mt7663_cursor(struct mt76_dev *dev) {
         hw_dma_idx = c->cursor;
         hw_dma_idx_next = c->refresh;
         hw_cpu_idx_override = c->posted;
+        /* A producer tries to publish while an initial cursor is sampled. */
+        if (strcmp(c->name, "initial beyond posted") == 0)
+            publish_after_dma_read = 1;
         inject_more_on_reread = c->reread;
         mt76_dma_tx_cleanup(dev, &q, false);
 

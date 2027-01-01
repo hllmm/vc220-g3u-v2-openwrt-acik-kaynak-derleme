@@ -3,36 +3,47 @@ Subject: [PATCH] wifi: mt76: check the MT7663 TX DMA completion cursor
 For normal MT7663 TX cleanup, accept a hardware DMA index only if it
 falls within the ring and within both the pending and published ranges.
 Enqueue updates queued before writing the CPU index, so queued alone
-cannot distinguish descriptors still being prepared. Apply the same
-check after refreshing the index, accounting for earlier reclamation.
+cannot distinguish descriptors still being prepared. Take both cursor
+samples under the producer lock so a later enqueue cannot validate an
+old DMA sample. Apply the same check after refreshing the index.
 
 Stop at the first invalid sample, commit any earlier valid work and
 warn after unlocking. Leave flushes and other chips unchanged.
 
 --- a/dma.c
 +++ b/dma.c
-@@ -415,11 +415,42 @@
+@@ -415,11 +415,52 @@
  	spin_unlock_bh(&q->lock);
  }
  
-+static bool mt76_dma_tx_valid_idx(struct mt76_queue *q, u32 idx,
-+				  int tail, int done)
++static bool mt76_dma_tx_read_idx(struct mt76_queue *q, int tail, int done,
++				 bool check_idx, u32 *idx)
 +{
 +	u32 posted_idx;
-+	int distance, posted;
++	int distance, pending, posted;
 +
-+	if (idx >= (u32)q->ndesc)
++	if (!check_idx) {
++		*idx = Q_READ(q, dma_idx);
++		return true;
++	}
++
++	/* Serialize the snapshot with the producer's doorbell update. */
++	spin_lock_bh(&q->lock);
++	*idx = Q_READ(q, dma_idx);
++	posted_idx = Q_READ(q, cpu_idx);
++	pending = q->queued - done;
++	spin_unlock_bh(&q->lock);
++
++	if (*idx >= (u32)q->ndesc)
 +		return false;
 +
-+	distance = (int)idx - tail;
++	distance = (int)*idx - tail;
 +	if (distance < 0)
 +		distance += q->ndesc;
 +
 +	if (!distance)
 +		return true;
 +
-+	/* The producer can increase queued before updating the doorbell. */
-+	posted_idx = Q_READ(q, cpu_idx);
 +	if (posted_idx >= (u32)q->ndesc)
 +		return false;
 +	posted = (int)posted_idx - tail;
@@ -40,7 +51,7 @@ warn after unlocking. Leave flushes and other chips unchanged.
 +		posted += q->ndesc;
 +
 +	/* Reclaimed descriptors in the local batch still count in queued. */
-+	return distance <= posted && posted <= READ_ONCE(q->queued) - done;
++	return distance <= posted && posted <= pending;
 +}
 +
  static void
@@ -55,15 +66,14 @@ warn after unlocking. Leave flushes and other chips unchanged.
  	int last, tail, done = 0;
  	int remaining, batch;
  
-@@ -440,8 +471,14 @@
+@@ -440,8 +481,13 @@
  	tail = q->tail;
  	if (flush)
  		last = -1;
 -	else
 -		last = Q_READ(q, dma_idx);
 +	else {
-+		idx = Q_READ(q, dma_idx);
-+		if (check_idx && unlikely(!mt76_dma_tx_valid_idx(q, idx, tail, done))) {
++		if (unlikely(!mt76_dma_tx_read_idx(q, tail, done, check_idx, &idx))) {
 +			invalid = true;
 +			goto commit;
 +		}
@@ -72,15 +82,14 @@ warn after unlocking. Leave flushes and other chips unchanged.
  
  	while (READ_ONCE(q->queued) - done > 0 && tail != last) {
  		mt76_dma_tx_cleanup_idx(dev, q, tail, &entry);
-@@ -472,15 +509,28 @@
+@@ -472,15 +518,27 @@
  			if (++batch == 64 || !remaining)
  				break;
  		}
 -		if (!flush && tail == last)
 -			last = Q_READ(q, dma_idx);
 +		if (!flush && tail == last) {
-+			idx = Q_READ(q, dma_idx);
-+			if (check_idx && unlikely(!mt76_dma_tx_valid_idx(q, idx, tail, done))) {
++			if (unlikely(!mt76_dma_tx_read_idx(q, tail, done, check_idx, &idx))) {
 +				invalid = true;
 +				break;
 +			}
