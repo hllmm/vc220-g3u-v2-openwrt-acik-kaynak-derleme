@@ -326,6 +326,22 @@ with tempfile.TemporaryDirectory() as temp:
                 'unexpected div/divu in packaged mt76.ko mt76_queue_tx_complete'
             mt76_dirs = sorted((ow / 'build_dir/target-mips_24kc_musl/linux-econet_en751221').glob('mt76-*'))
             assert len(mt76_dirs) == 1, mt76_dirs
+            if (ow/'package/kernel/mt76/patches/916-mt76-requeue-pending-stations.patch').is_file():
+                def worker_code(module, symbol):
+                    dump = sp.check_output([objdumps[0], '-d',
+                                            '--disassemble=' + symbol,
+                                            module], text=True)
+                    assert f'<{symbol}>:' in dump, module
+                    return re.findall(r'(?m)^\s*[0-9a-f]+:\s+([0-9a-f]{8})\s', dump)
+                symbols = ['mt76_txq_schedule_pending']
+                if (ow/'package/kernel/mt76/patches/918-mt7663-account-rx-descriptors.patch').is_file():
+                    symbols += ['mt76_register_device', 'mt76_txq_schedule',
+                                'mt76_tx_worker_run', 'mt76_dma_rx_poll']
+                for name in symbols:
+                    packaged = worker_code(mt76_path, name)
+                    assert packaged and packaged == worker_code(mt76_dirs[0]/'mt76.ko', name), \
+                        f'packaged {name} differs from the build'
+                print('MT76 packaged functions match compiled module:', ', '.join(symbols))
             for obj_name in ('dma.o', 'tx.o'):
                 dis_obj = sp.check_output([objdumps[0], '-d', mt76_dirs[0] / obj_name], text=True)
                 assert not re.search(r'\bdivu?\b', dis_obj), f'unexpected div/divu in mt76 {obj_name}'

@@ -25,6 +25,8 @@ struct mt76_dev {
     bool mt7663;
 };
 static int completions;
+enum scenario { NORMAL, DROP, NO_SKB, FRAGMENTS };
+static enum scenario mode;
 #define is_mt7663(d) ((d)->mt7663)
 #define mt76_priv(d) (d)
 #define rcu_read_lock() ((void)0)
@@ -52,8 +54,11 @@ static struct sk_buff skb_buf;
 #define PTR_ERR(p) ((intptr_t)(p))
 #define SKB_WITH_OVERHEAD(size) (size)
 #define dev_kfree_skb(skb) assert(0)
-#define mt76_add_fragment(...) assert(0)
-#define napi_build_skb(data, size) (&skb_buf)
+#define mt76_add_fragment(d,q,data,len,more,info,direct) do { \
+    assert(mode == FRAGMENTS && !(more) && (q)->rx_head == &skb_buf); \
+    (q)->rx_head = NULL; packets++; \
+} while (0)
+#define napi_build_skb(data, size) (mode == NO_SKB ? NULL : &skb_buf)
 #define skb_reserve(skb, off) assert(!(off))
 #define skb_mark_for_recycle(skb) ((void)0)
 #define __skb_put(skb, len) ((void)0)
@@ -69,7 +74,8 @@ static unsigned char *mt76_dma_dequeue(struct mt76_dev *d, struct mt76_queue *q,
     words[0] = q->tail++ < control_count ? control : DATA;
     *len = 8 * sizeof(u32);
     *info = 0;
-    *more = *drop = false;
+    *drop = mode == DROP;
+    *more = mode == FRAGMENTS && (q->tail & 1) && q->tail < 511;
     return (unsigned char *)words;
 }
 
@@ -98,17 +104,32 @@ static void run(enum rx_pkt_type type, int count, int budget, bool bounded)
     control = type;
     control_count = count;
     notify = status = packets = released = refills = completions = 0;
+    bool charged = bounded && (mode == NORMAL || COUNT_ALL);
+    int expected = charged ? 511 : mode == FRAGMENTS ? 256 :
+                   mode == NORMAL ? 511 - count : 0;
     int polls = 0;
     do {
         int start = q->tail;
         int done = mt76_dma_rx_poll(napi, budget);
         assert(done <= budget && (done == budget || completions == 1));
-        if (bounded)
+        if (charged)
             assert(q->tail - start == done);
+        if (mode != NORMAL && !polls && budget == 64) {
+            const char *what = mode == DROP ? "drop" : mode == NO_SKB ? "no-skb" : "fragments";
+            printf("MT7663 count_all=%d %s first_poll=%d charged=%d\n",
+                   COUNT_ALL, what, q->tail, done);
+            assert(q->tail == (charged ? 64 : mode == FRAGMENTS ? 127 : 511));
+        }
         assert(++polls <= 512);
     } while (!completions);
-    assert(polls == (bounded ? 511 : 511 - count) / budget + 1);
-    assert(packets == 511 - count && q->tail == 511 && completions == 1);
+    assert(polls == expected / budget + 1);
+    assert(q->tail == 511 && completions == 1 && !q->rx_head);
+    if (mode != NORMAL) {
+        assert(packets == (mode == FRAGMENTS ? 256 : 0));
+        assert(released == (mode == FRAGMENTS ? 0 : 511));
+        return;
+    }
+    assert(packets == 511 - count);
     assert(notify == (type == PKT_TYPE_TXRX_NOTIFY ? count : 0));
     assert(status == (type == PKT_TYPE_TXS ? count : 0));
     assert(released == count && refills >= polls);
@@ -120,6 +141,9 @@ static void run(enum rx_pkt_type type, int count, int budget, bool bounded)
 int main(void)
 {
     for (int budget = 1; budget <= 512; budget *= 2) {
+        for (mode = DROP; mode <= FRAGMENTS; mode++)
+            run(DATA, 0, budget, true);
+        mode = NORMAL;
         run(DATA, 0, budget, true);
         run(PKT_TYPE_TXRX_NOTIFY, 447, budget, true);
         run(PKT_TYPE_TXRX_NOTIFY, 511, budget, true);

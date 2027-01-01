@@ -51,7 +51,19 @@ $1 ~ /^[0-9]+:$/ && ($NF == "mt7615e" || $NF == "econet_eth-0.0" ||
 }' /proc/interrupts
 awk '/^(whnat_enabled |whnat_ipv6 |whnat_down |whnat_down6 |whnat_fallback |whnat_dropped |cache_flush_timeout |active_flows |bind_ok |flow_add |flow_del )/{print $1,$3}' /sys/kernel/debug/econet_eth_ppe/stats
 awk '$1 == "oom_kill" {print $1,$2}' /proc/vmstat
-awk 'NR>1{s+=$3} END{print "txq_5g",s+0}' /sys/kernel/debug/ieee80211/phy1/mt76/xmit-queues
+awk '
+$1 ~ /^[0-9]+$/ && $2 == "|" && $3 ~ /^[0-9]+$/ {
+    print "txq_5g_" $1, $3
+    sum += $3
+    rows++
+}
+END {if (rows) print "txq_5g", sum+0}' /sys/kernel/debug/ieee80211/phy1/mt76/xmit-queues
+for dev in eth0 eth1 phy1-ap0; do
+    mask=/sys/class/net/$dev/queues/rx-0/rps_cpus
+    if [ -r "$mask" ] && read -r value < "$mask"; then
+        echo "rps_$dev 0x$value"
+    fi
+done
 for n in 0 1; do
     a=phy$n-ap0
     echo "ap$n $(ubus -t 2 call hostapd.$a get_status 2>/dev/null | awk -F'"' '/"status"/{print $4}')"
@@ -67,10 +79,10 @@ ERRORS = r"""
 for file in /sys/fs/pstore/*; do
     test -f "$file" || continue
     echo "pstore $(basename "$file")"
-    grep -Ei 'QDMA RX refill|invalid TX DMA cursor|call trace|kernel panic|oops:|lockup|rcu.*stall|watchdog|reboot:|WHNAT (phy|off)|ecc:|out of memory|oom-kill|blocked for more than|econet_ptm: (reset failed|MAC idle timeout)' "$file" | tail -35
+    grep -Ei 'QDMA RX refill|invalid TX DMA cursor|timeout waiting for MCU reset|call trace|\[<[[:xdigit:]]+>\] [[:alnum:]_.]+[+]|(epc|ra)[[:space:]]+:[[:space:]]+[[:xdigit:]]+ |bus error, epc|kernel panic|oops:|lockup|rcu.*stall|watchdog|reboot:|WHNAT (phy|off)|ecc:|out of memory|oom-kill|blocked for more than|econet_ptm: (reset failed|MAC idle timeout)' "$file" | tail -80
 done
 """
-LIVE = r"""dmesg | grep -Ei 'QDMA RX refill|invalid TX DMA cursor|mt7663:|cache flush timeout|WARNING: CPU|soft lockup|hard lockup|rcu.*stall|out of memory|oom-kill|blocked for more than|econet_ptm: (reset failed|MAC idle timeout)' | tail -8"""
+LIVE = r"""dmesg | grep -Ei 'QDMA RX refill|invalid TX DMA cursor|timeout waiting for MCU reset|mt7663:|cache flush timeout|WARNING: CPU|soft lockup|hard lockup|rcu.*stall|out of memory|oom-kill|blocked for more than|econet_ptm: (reset failed|MAC idle timeout)' | tail -8"""
 
 
 class IncompleteSample(EOFError):

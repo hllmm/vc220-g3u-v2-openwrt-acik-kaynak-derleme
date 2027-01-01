@@ -4,6 +4,31 @@
 
 RC.7 kayıtlarında yeniden başlamadan önceki son örnekte CPU %20, kullanılabilir bellek yaklaşık 63 MiB idi. Son örnekle yeni çekirdeğin açılışı arasında yaklaşık 47 saniye var. Bu aralık örnekleme ve açılış süresini de içeriyor. Son saniyelerdeki 5 GHz trafik hızı bilinmiyor. Kayıtlarda bu olaya ait bir MT7663 zaman aşımı, çekirdek paniği veya bellek tükenmesi görünmüyor. Sonraki iki kesintide açılış kimliği aynı kaldı. MT7530 WAN portu yaklaşık 3,12 ve 2,08 saniye bağlantı kaybetti, ardından 1 Gbit/sn hızında bağlandı. Bu iki olay ayrı incelenmeli.
 
+## 5 GHz yükü altında işlem süresini sınırlama (917 ve 918)
+
+[917](../../overlay/package/kernel/mt76/patches/917-mt7663-bound-tx-worker.patch) PCIe MT7663 için bir erişim sınıfındaki gönderim çağrısını 64 çerçeveyle sınırlar. Bütçe dolunca mac80211 turunu bitirir ve gönderim işçisini yeniden zamanlar. Doğrudan gönderimdeki her yazılım kuyruğuna ayrıca 64 çerçeve sınırı uygulanır. Bu sayı bütün işçinin toplamı veya milisaniye cinsinden bir süre sınırı değildir. Aynı ana radyonun bir turda iki defa taranması önlenir. İşçi normal zamanlama önceliğinde kalır. Böylece diğer işler de işlemciye erişebilir. Azami hız ve gecikme üzerindeki etkisi henüz cihazda ölçülmedi.
+
+Ortak mt76 başlatma yolunda işçi oluşturulamazsa sürücü artık boş görev işaretçisine öncelik ayarlamadan kaydı geri alır ve hatayı döndürür. Bu durum cihaz başlatılırken veya sürücü yeniden yüklenirken ortaya çıkabilir.
+
+[918](../../overlay/package/kernel/mt76/patches/918-mt7663-account-rx-descriptors.patch) MT7663 alımında atılan kayıtları, tampon ayrılamayan kayıtları ve parçalı paketlerin devamını da bütçeye ekler. Kısmen toplanan paket bir sonraki turda tamamlanabilir.
+
+| Konak benzetimi | 916 | 918 |
+|---|---:|---:|
+| İki istemci, toplam 4.096 çerçeve, tek erişim sınıfında bir çağrıda en çok gönderilen | 4.096 | 64 |
+| 511 kayıt atıldığında ilk turda incelenen / bildirilen | 511 / 0 | 64 / 64 |
+| Tampon oluşturulamadığında ilk turda incelenen / bildirilen | 511 / 0 | 64 / 64 |
+| Parçalı paketlerde ilk turda incelenen / bildirilen | 127 / 64 | 64 / 64 |
+
+[Gönderim](../../tests/test_mt7663_worker.sh) ve [alım](../../tests/test_mt76_dma_opt.sh) testleri gerçek sürücü döngülerini taklit kuyruklarla çalıştırır. İlk iki gönderim örneğinde art arda 7 veya 200 çerçeve hazır olur. Her iki istemcinin 2.048'er çerçevesi tamamlanır. Alım testi 1 ile 512 arasında ikinin kuvveti bütçeleri dener. Tabloda alım bütçesi 64'tür. Testler cihazın yeniden başlamasını üretmez ve gerçek kilit süresini ölçmez. Watchdog ve çekirdek panik ayarları korunur.
+
+## İki istemciyle bekleyen gönderimler (916)
+
+`0fcc957` ile derlenen mt76 kaynağında `mt76_txq_schedule_pending()` bir istemcinin durdurulmuş kuyruğundan dönen hatayı sonraki istemcilere taşıyor. Ayrıca bir istemciyi yeniden listelemek için hem normal hem de kanal dışı kuyruğunun dolu olmasını istiyor. Yalnız birinde paket kalırsa yeni gönderim gelene kadar paketler bekleyebiliyor. Bu yol doğrudan `mt76_tx()` ile sıraya giren çerçeveleri kapsıyor. Normal mac80211 veri kuyrukları ayrı işleniyor. Hata 915 numaralı yamadan önce de vardı.
+
+[916 numaralı yama](../../overlay/package/kernel/mt76/patches/916-mt76-requeue-pending-stations.patch) her istemciyi ayrı değerlendiriyor ve iki kuyruktan herhangi birinde iş kaldığında istemciyi sonraki tur için saklıyor. Ortak mt76 kodunda çalıştığından her iki radyoyu da kapsıyor. [Konak testi](../../tests/mt76_stations_host.c) gerçek liste işlevini ve taklit gönderim kuyruklarını kullanıyor. İlk istemci durdurulmuş, ikincisi gönderime hazırken eski kodda ikincinin paketi gönderilmedi ve ilk istemci listeden düştü. Yeni kodda ikinci istemci gönderdi ve ilk istemci engel kalktığında yeni paket gelmeden devam etti.
+
+Bu test cihazın yeniden başlamasını üretmez. `0fcc957` için eldeki beş dakikalık kayıtta 5 GHz üzerinde tek istemci vardı ve WAN alım sayacı sıfırdı. [PC izleyicisi](kararlilik-izle.py) artık 5 GHz gönderim halkalarını ayrı ayrı ve RX kuyruğunun RPS maskesini kaydediyor. Bunlar yazılımda bekleyen istemci listesini ölçmez. Yeniden açılıştan sonra pstore içinde varsa MIPS çağrı zinciri, EPC, RA ve MCU sıfırlama zaman aşımı satırlarını da alır. İzleyici açılıştan sonra başlatılırsa önceki çekirdeğin kaydı ilk satırın `pstore` alanında bulunur.
+
 ## RC.8 değişiklikleri ve test sonuçları
 
 [910 numaralı yama](../../overlay/package/kernel/mt76/patches/910-mt7663-bound-tx-cleanup-and-rx-work.patch) yalnızca MT7663 için aşağıdaki davranışları değiştirir.

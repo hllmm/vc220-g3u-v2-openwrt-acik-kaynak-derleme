@@ -126,6 +126,31 @@ class MonitorTests(unittest.TestCase):
             text=True, input=warning + '\nunrelated message\n')
         self.assertEqual(output, warning + '\n')
 
+    def test_tx_queues(self):
+        path = '/sys/kernel/debug/ieee80211/phy1/mt76/xmit-queues'
+        command = re.search(r"(?ms)^awk '[^']*' " + re.escape(path) + "$",
+                            self.monitor['SAMPLE']).group(0).removesuffix(path)
+        header = ' queue | hw-queued | head | tail |\n'
+        for rows, expected in (
+            ('', ''),
+            (' 0 | 0 | 1 | 1 |\n 2 | 5 | 3 | 510 |\n 3 | 2 | 7 | 5 |\n',
+             'txq_5g_0 0\ntxq_5g_2 5\ntxq_5g_3 2\ntxq_5g 7\n'),
+        ):
+            self.assertEqual(subprocess.check_output(['sh', '-c', command],
+                             text=True, input=header + rows), expected)
+
+    def test_pstore_mips_trace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = ('[224.00] epc   : 81234567 mt76_tx_worker+0x2/0x90\n'
+                     '[224.00] ra    : 81234111 __mt76_worker_fn+0xa/0x20\n'
+                     '[224.00] Call Trace:\n'
+                     '[224.00] [<81234111>] __mt76_worker_fn+0xa/0x20 [mt76]\n'
+                     'Timeout waiting for MCU reset state 1\n')
+            (Path(tmp)/'console-ramoops-0').write_text(trace + 'unrelated text\n')
+            command = self.monitor['ERRORS'].replace('/sys/fs/pstore/', './')
+            self.assertEqual(subprocess.check_output(['sh', '-c', command],
+                             text=True, cwd=tmp), 'pstore console-ramoops-0\n' + trace)
+
     def test_missing_exit_status_has_deadline(self):
         result = reply(SAMPLE, ready=False)
         rows = self.capture([result, reply(SAMPLE), reply(), reply()], 7)

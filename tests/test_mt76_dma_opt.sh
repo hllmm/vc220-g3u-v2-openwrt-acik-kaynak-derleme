@@ -57,6 +57,17 @@ sed -n '
 # Rebuild the pre-910 cleanup path on a disposable copy.
 mkdir "$work/before"
 cp "$dir/mt76.h" "$dir/tx.c" "$dir/dma.c" "$work/before/"
+rx_patch=overlay/package/kernel/mt76/patches/918-mt7663-account-rx-descriptors.patch
+rx_bounded=0
+if patch -s -R --force --dry-run --fuzz=0 -d "$work/before" -p1 < "$rx_patch" >/dev/null; then
+    patch -s -R --force --fuzz=0 -d "$work/before" -p1 < "$rx_patch"
+    cp "$work/before/dma.c" "$work/previous-rx.c"
+    rx_bounded=1
+fi
+if [ "${VC220_RX_BOUNDED:-$rx_bounded}" != "$rx_bounded" ]; then
+    echo "Prepared MT7663 RX accounting differs from selected patches" >&2
+    exit 1
+fi
 cursor_patch=overlay/package/kernel/mt76/patches/915-mt7663-validate-tx-dma-cursor.patch
 if [ -f "$cursor_patch" ] &&
    patch -s -R --force --dry-run --fuzz=0 -d "$work/before" -p1 < "$cursor_patch" >/dev/null; then
@@ -504,10 +515,17 @@ int main(void) {
 C
 "$work/test"
 
-# Feed complete, non-WED descriptors through the driver's RX budget logic.
-sed -n '/^bool mt7615_rx_check(/,/^}/p' "$dir/mt7615/mac.c" > "$work/rx.h"
-sed -n '/^mt76_dma_rx_process(/,/^}/p' "$dir/dma.c" |
-    sed '1i static int' >> "$work/rx.h"
-sed -n '/^int mt76_dma_rx_poll(/,/^}/p' "$dir/dma.c" >> "$work/rx.h"
-${CC:-cc} -std=gnu11 -Wall -Werror -O2 -I"$work" -o "$work/rx" tests/mt7663_rx_host.c
-"$work/rx"
+# Compare the prepared RX loop with the same loop before patch 918.
+test_rx() {
+    sed -n '/^bool mt7615_rx_check(/,/^}/p' "$dir/mt7615/mac.c" > "$work/rx.h"
+    sed -n '/^mt76_dma_rx_process(/,/^}/p' "$1" |
+        sed '1i static int' >> "$work/rx.h"
+    sed -n '/^int mt76_dma_rx_poll(/,/^}/p' "$1" >> "$work/rx.h"
+    ${CC:-cc} -std=gnu11 -Wall -Werror -O2 -DCOUNT_ALL="$2" -I"$work" \
+        -o "$work/rx" tests/mt7663_rx_host.c
+    "$work/rx"
+}
+test_rx "$dir/dma.c" "$rx_bounded"
+if [ "$rx_bounded" = 1 ]; then
+    test_rx "$work/previous-rx.c" 0
+fi

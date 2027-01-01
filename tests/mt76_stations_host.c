@@ -57,7 +57,12 @@ static void list_splice_init(struct list_head *src, struct list_head *dst)
 #endif
 
 struct napi_struct { bool missed; int repolls; };
-struct mt76_wcid { struct list_head poll_list; int sta, idx, phy_idx; };
+struct sk_buff_head { int frames; bool stopped; };
+struct mt76_wcid {
+	struct list_head poll_list, tx_list;
+	int sta, idx, phy_idx;
+	struct sk_buff_head tx_pending, tx_offchannel;
+};
 struct mt76_dev {
 	u32 wcid_mask[1];
 	struct list_head sta_poll_list;
@@ -131,6 +136,92 @@ static int mt7615_mcu_add_bss_info(struct mt7615_phy *phy,
 #define mt76_connac_power_save_sched(...) (pm++)
 #include "path.h"
 
+#if !OLD && !LEGACY
+struct mt76_phy { struct list_head tx_list; bool offchannel; };
+#define spin_lock spin_lock_bh
+#define spin_unlock spin_unlock_bh
+#define local_bh_disable() ((void)0)
+#define local_bh_enable() ((void)0)
+#define list_add_tail(item, head) enqueue(head, item)
+#define skb_queue_empty(q) (!(q)->frames)
+#define skb_queue_empty_lockless skb_queue_empty
+static int sent, attempts;
+static bool concurrent_enqueue;
+
+static int mt76_txq_schedule_pending_wcid(struct mt76_phy *phy,
+					 struct mt76_wcid *wcid,
+					 struct sk_buff_head *q)
+{
+	assert(!locked && rcu && ++attempts <= 8);
+	if (q->frames && q->stopped)
+		return -1;
+	sent += q->frames;
+	q->frames = 0;
+	if (concurrent_enqueue && q == &wcid->tx_pending) {
+		concurrent_enqueue = false;
+		q->frames++;
+		spin_lock(&phy->tx_lock);
+		enqueue(&phy->tx_list, &wcid->tx_list);
+		spin_unlock(&phy->tx_lock);
+	}
+	return 0;
+}
+#include "pending.h"
+
+static void test_pending(void)
+{
+	struct mt76_phy phy = {0};
+	struct mt76_wcid a = {0}, b = {0};
+
+	INIT_LIST_HEAD(&phy.tx_list);
+	INIT_LIST_HEAD(&a.tx_list);
+	INIT_LIST_HEAD(&b.tx_list);
+	a.tx_pending = (struct sk_buff_head){ 2, true };
+	b.tx_pending.frames = 1;
+	enqueue(&phy.tx_list, &a.tx_list);
+	enqueue(&phy.tx_list, &b.tx_list);
+	mt76_txq_schedule_pending(&phy);
+	printf("stopped first queue: second sent=%d, first listed=%d\n",
+	       sent, !list_empty(&a.tx_list));
+	fflush(stdout);
+	assert(sent == 1 && !b.tx_pending.frames && list_empty(&b.tx_list));
+	assert(a.tx_pending.frames == 2 && !list_empty(&a.tx_list));
+	a.tx_pending.stopped = false;
+	mt76_txq_schedule_pending(&phy);
+	assert(sent == 3 && list_empty(&phy.tx_list));
+
+	/* Off-channel traffic goes first. Normal traffic waits for return. */
+	attempts = 0;
+	phy.offchannel = true;
+	a.tx_offchannel = (struct sk_buff_head){ 1, true };
+	a.tx_pending.frames = 1;
+	enqueue(&phy.tx_list, &a.tx_list);
+	mt76_txq_schedule_pending(&phy);
+	assert(sent == 3 && !list_empty(&a.tx_list));
+	a.tx_offchannel.stopped = false;
+	mt76_txq_schedule_pending(&phy);
+	assert(sent == 4 && a.tx_pending.frames && !list_empty(&a.tx_list));
+	phy.offchannel = false;
+	concurrent_enqueue = true;
+	mt76_txq_schedule_pending(&phy);
+	assert(sent == 5 && !list_empty(&a.tx_list));
+	mt76_txq_schedule_pending(&phy);
+	assert(sent == 6 && list_empty(&phy.tx_list) && !locked && !rcu);
+
+	/* Only the off-channel queue has work. Both stations are blocked. */
+	attempts = 0;
+	a.tx_offchannel = (struct sk_buff_head){ 1, true };
+	b.tx_pending = (struct sk_buff_head){ 1, true };
+	enqueue(&phy.tx_list, &a.tx_list);
+	enqueue(&phy.tx_list, &b.tx_list);
+	mt76_txq_schedule_pending(&phy);
+	assert(sent == 6 && !list_empty(&a.tx_list) && !list_empty(&b.tx_list));
+	a.tx_offchannel.stopped = b.tx_pending.stopped = false;
+	mt76_txq_schedule_pending(&phy);
+	assert(sent == 8 && list_empty(&phy.tx_list) && !locked && !rcu);
+}
+#endif
+
 static void test_poll(void)
 {
 	struct mt7603_dev dev = {0};
@@ -190,6 +281,9 @@ static void test_add(int stage, int error, int type)
 
 int main(void)
 {
+#if !OLD && !LEGACY
+	test_pending();
+#endif
 	test_poll();
 	test_add(1, -ETIMEDOUT, NL80211_IFTYPE_STATION);
 	test_add(2, -EINVAL, NL80211_IFTYPE_STATION);

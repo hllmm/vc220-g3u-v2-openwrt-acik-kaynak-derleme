@@ -1,0 +1,48 @@
+Subject: [PATCH] wifi: mt76: charge all consumed MT7663 RX descriptors
+
+A poll previously skipped work for dropped entries, skb allocation
+failures and continuations. Debit the NAPI budget once per descriptor
+and preserve the partial frame across poll boundaries. Leave the
+existing special queue and EAGAIN accounting intact.
+
+--- a/dma.c
++++ b/dma.c
+@@ -1128,6 +1128,12 @@
+ 			continue;
+ 		}
+ 
++		/* Account for every consumed MT7663 descriptor, including
++		 * drops, allocation failures and fragment continuations.
++		 */
++		if (is_mt7663(dev))
++			done++;
++
+ 		if (drop)
+ 			goto free_frag;
+ 
+@@ -1149,14 +1155,8 @@
+ 		}
+ 
+ 		if (!more && dev->drv->rx_check &&
+-		    !(dev->drv->rx_check(dev, data, len))) {
+-			/* MT7663 TX-free and TXS consume NAPI work too. Returning
+-			 * the budget leaves NAPI scheduled for the next poll.
+-			 */
+-			if (is_mt7663(dev))
+-				done++;
++		    !(dev->drv->rx_check(dev, data, len)))
+ 			goto free_frag;
+-		}
+ 
+ 		skb = napi_build_skb(data, q->buf_size);
+ 		if (!skb)
+@@ -1168,7 +1168,8 @@
+ 		*(u32 *)skb->cb = info;
+ 
+ 		__skb_put(skb, len);
+-		done++;
++		if (!is_mt7663(dev))
++			done++;
+ 
+ 		if (more) {
+ 			q->rx_head = skb;

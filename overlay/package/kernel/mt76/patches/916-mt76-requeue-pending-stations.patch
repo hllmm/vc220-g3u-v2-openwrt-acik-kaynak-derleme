@@ -1,0 +1,49 @@
+Subject: [PATCH] wifi: mt76: keep blocked stations on the pending TX list
+
+A stopped queue used to skip all remaining WCIDs in the snapshot.
+A WCID with frames in only one software queue was then left off the
+next work list until another enqueue for that station.
+
+Keep the off-channel result local to its WCID and requeue either kind
+of backlog on the live list. The snapshot is still consumed only once.
+Use lockless queue checks because tx_lock protects list membership,
+while each skb queue has its own lock.
+
+--- a/tx.c
++++ b/tx.c
+@@ -713,7 +713,6 @@
+ void mt76_txq_schedule_pending(struct mt76_phy *phy)
+ {
+ 	LIST_HEAD(tx_list);
+-	int ret = 0;
+ 
+ 	if (list_empty(&phy->tx_list))
+ 		return;
+@@ -725,20 +724,21 @@
+ 	list_splice_init(&phy->tx_list, &tx_list);
+ 	while (!list_empty(&tx_list)) {
+ 		struct mt76_wcid *wcid;
++		int ret;
+ 
+ 		wcid = list_first_entry(&tx_list, struct mt76_wcid, tx_list);
+ 		list_del_init(&wcid->tx_list);
+ 
+ 		spin_unlock(&phy->tx_lock);
+-		if (ret >= 0)
+-			ret = mt76_txq_schedule_pending_wcid(phy, wcid, &wcid->tx_offchannel);
++		ret = mt76_txq_schedule_pending_wcid(phy, wcid, &wcid->tx_offchannel);
+ 		if (ret >= 0 && !phy->offchannel)
+-			ret = mt76_txq_schedule_pending_wcid(phy, wcid, &wcid->tx_pending);
++			mt76_txq_schedule_pending_wcid(phy, wcid, &wcid->tx_pending);
+ 		spin_lock(&phy->tx_lock);
+ 
+-		if (!skb_queue_empty(&wcid->tx_pending) &&
+-		    !skb_queue_empty(&wcid->tx_offchannel) &&
+-		    list_empty(&wcid->tx_list))
++		/* Retry on the next pass, unless a producer already linked it. */
++		if (list_empty(&wcid->tx_list) &&
++		    (!skb_queue_empty_lockless(&wcid->tx_pending) ||
++		     !skb_queue_empty_lockless(&wcid->tx_offchannel)))
+ 			list_add_tail(&wcid->tx_list, &phy->tx_list);
+ 	}
+ 	spin_unlock(&phy->tx_lock);

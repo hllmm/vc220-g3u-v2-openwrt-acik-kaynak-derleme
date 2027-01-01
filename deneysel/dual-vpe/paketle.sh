@@ -19,9 +19,27 @@ kernel_dir="$tree/build_dir/target-mips_24kc_musl/linux-econet_en751221/linux-6.
 hpt_patch=931-clocksource-timer-econet-guard-event-handler.patch
 pse_patch=914-mt7603-remap-pse-client-reset.patch
 cursor_patch=915-mt7663-validate-tx-dma-cursor.patch
+pending_patch=916-mt76-requeue-pending-stations.patch
+worker_patch=917-mt7663-bound-tx-worker.patch
+rx_patch=918-mt7663-account-rx-descriptors.patch
+pending=0
+if [[ -f "$tree/package/kernel/mt76/patches/$pending_patch" ]]; then
+    pending=1
+fi
 stability=0
 if [[ -f "$tree/target/linux/econet/patches-6.18/$hpt_patch" ]]; then
     stability=1
+fi
+bounded=0
+if [[ -f "$tree/package/kernel/mt76/patches/$worker_patch" ||
+      -f "$tree/package/kernel/mt76/patches/$rx_patch" ]]; then
+    if [[ $pending != 1 || $stability != 1 ||
+          ! -f "$tree/package/kernel/mt76/patches/$worker_patch" ||
+          ! -f "$tree/package/kernel/mt76/patches/$rx_patch" ]]; then
+        echo "Incomplete VC220 MT7663 worker/RX patch set" >&2
+        exit 1
+    fi
+    bounded=1
 fi
 for patch in "$pse_patch" "$cursor_patch"; do
     if [[ -f "$tree/package/kernel/mt76/patches/$patch" ]]; then
@@ -62,6 +80,8 @@ if [[ -f "$tree/package/kernel/econet-eth/patches/14-econet-eth-recheck-bridge-o
     name="vc220-g3u-v2-rc6-reload-$variant"
     for patch in "$root"/overlay/package/kernel/mt76/patches/*.patch; do
         if [[ $stability == 0 && ( ${patch##*/} == "$pse_patch" || ${patch##*/} == "$cursor_patch" ) ]]; then continue; fi
+        if [[ $pending == 0 && ${patch##*/} == "$pending_patch" ]]; then continue; fi
+        if [[ $bounded == 0 && ( ${patch##*/} == "$worker_patch" || ${patch##*/} == "$rx_patch" ) ]]; then continue; fi
         cmp "$patch" "$tree/package/kernel/mt76/patches/${patch##*/}"
     done
     for patch in "$root"/overlay/target/linux/econet/patches-6.18/*.patch; do
@@ -72,11 +92,14 @@ if [[ -f "$tree/package/kernel/econet-eth/patches/14-econet-eth-recheck-bridge-o
     [[ ${#mt76_dirs[@]} -eq 1 && -d "${mt76_dirs[0]}" ]]
     python3 -B "$root/tests/test_mt76_reload.py" "${mt76_dirs[0]}"
     if [[ -f "$tree/package/kernel/mt76/patches/911-mt76-bound-mt7603-poll-and-release-failed-wcid.patch" ]]; then
-        sh "$root/tests/test_mt76_stations.sh" "${mt76_dirs[0]}"
+        VC220_MT76_LEGACY=$((1 - pending)) sh "$root/tests/test_mt76_stations.sh" "${mt76_dirs[0]}"
     fi
     if [[ $stability == 1 ]]; then
         sh "$root/tests/test_mt7603_pse_reset.sh" "${mt76_dirs[0]}"
-        env -u VC220_MT76_LEGACY sh "$root/tests/test_mt76_dma_opt.sh" "${mt76_dirs[0]}"
+        if [[ $bounded == 1 ]]; then
+            sh "$root/tests/test_mt7663_worker.sh" "${mt76_dirs[0]}"
+        fi
+        env -u VC220_MT76_LEGACY VC220_RX_BOUNDED="$bounded" sh "$root/tests/test_mt76_dma_opt.sh" "${mt76_dirs[0]}"
     elif [[ -f "$tree/package/kernel/mt76/patches/909-mt76-mips-dma-fastpath-and-tx-cleanup-batch.patch" ]]; then
         VC220_MT76_LEGACY=1 sh "$root/tests/test_mt76_dma_opt.sh" "${mt76_dirs[0]}"
     fi
@@ -120,6 +143,13 @@ if [[ $stability == 1 ]]; then
     sh "$root/tests/test_hpt_handler.sh" "$kernel_dir"
     out="$root/cikti/vpe-stability-test/$variant"
     name="vc220-g3u-v2-vpe-stability-test-$variant"
+    if [[ $bounded == 1 ]]; then
+        out="$root/cikti/vpe-worker-918/$variant"
+        name="vc220-g3u-v2-vpe-worker-918-$variant"
+    elif [[ $pending == 1 ]]; then
+        out="$root/cikti/vpe-pending-916/$variant"
+        name="vc220-g3u-v2-vpe-pending-916-$variant"
+    fi
 fi
 if [[ $variant == dsl ]]; then
     cmp "$root/overlay/package/kernel/ecnt-dmt-612/ecnt_dmt_wrapper.c" \
