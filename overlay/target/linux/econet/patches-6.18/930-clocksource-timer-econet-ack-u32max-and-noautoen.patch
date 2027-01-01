@@ -1,0 +1,55 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] clocksource/drivers/timer-econet-en751221: ack with U32_MAX and avoid early IRQ
+
+Apply two upstream reliability fixes to the EcoNet EN751221/EN7528
+high-precision timer driver:
+
+1. In cevt_interrupt(), acknowledge by writing U32_MAX to reg_compare()
+   instead of reading and writing back reg_count(), so count never
+   catches or exceeds the acked compare target before set_next_event()
+   (or when no next event is programmed).
+2. Mark the per-CPU timer IRQ with IRQ_NOAUTOEN and enable it after
+   clockevents_config_and_register() so cevt_interrupt() can never
+   observe a NULL event_handler during CPU bring-up.
+
+--- a/drivers/clocksource/timer-econet-en751221.c
++++ b/drivers/clocksource/timer-econet-en751221.c
+@@ -85,7 +85,7 @@ static irqreturn_t cevt_interrupt(int ir
+ 	if (!cevt_is_pending(cpu))
+ 		return IRQ_NONE;
+ 
+-	iowrite32(ioread32(reg_count(cpu)), reg_compare(cpu));
++	iowrite32(U32_MAX, reg_compare(cpu));
+ 	dev->event_handler(dev);
+ 	return IRQ_HANDLED;
+ }
+@@ -118,6 +118,10 @@ static int cevt_init_cpu(uint cpu)
+ 	reg = ioread32(reg_ctl(cpu)) | ctl_bit_enabled(cpu);
+ 	iowrite32(reg, reg_ctl(cpu));
+ 
++	/* Configure and register before unmasking the timer IRQ. */
++	clockevents_config_and_register(cd, econet_timer.freq_hz,
++					ECONET_MIN_DELTA, ECONET_MAX_DELTA);
++
+ 	if (econet_timer.use_percpu_irq) {
+ 		enable_percpu_irq(cd->irq, IRQ_TYPE_NONE);
+ 	} else {
+@@ -126,10 +130,6 @@ static int cevt_init_cpu(uint cpu)
+ 				cd->name, econet_timer.irqs[cpu], cpu);
+ 	}
+ 
+-	/* Do this last because it synchronously configures the timer */
+-	clockevents_config_and_register(cd, econet_timer.freq_hz,
+-					ECONET_MIN_DELTA, ECONET_MAX_DELTA);
+-
+ 	return 0;
+ }
+ 
+@@ -171,6 +171,7 @@ static int __init cevt_init_percpu(struc
+ 		return -EINVAL;
+ 	}
+ 
++	irq_set_status_flags(irq, IRQ_NOAUTOEN);
+ 	ret = request_percpu_irq(irq, cevt_interrupt, np->name, &econet_timer_pcpu);
+ 	if (ret < 0) {
+ 		pr_err("%pOFn: IRQ %d setup failed (%d)\n", np, irq, ret);

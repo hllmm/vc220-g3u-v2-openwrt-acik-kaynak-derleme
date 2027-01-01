@@ -31,7 +31,7 @@ Backport notes for OpenWrt Linux 6.18.39: Keep EN7528 CPS, restrict VSMP to EN75
  		  They are based on single core MIPS 34Kc processors. To boot
 --- a/arch/mips/econet/init.c
 +++ b/arch/mips/econet/init.c
-@@ -33,6 +33,41 @@
+@@ -33,6 +33,42 @@
  	iowrite32(RESET, CR_AHB_RSTCR);
  }
  
@@ -51,6 +51,7 @@ Backport notes for OpenWrt Linux 6.18.39: Keep EN7528 CPS, restrict VSMP to EN75
 +{
 +	write_c0_status((read_c0_status() & ~ST0_IM) |
 +		(STATUSF_IP0 | STATUSF_IP1));
++	irq_enable_hazard();
 +}
 +
 +static int __init en751221_register_vsmp_smp_ops(void)

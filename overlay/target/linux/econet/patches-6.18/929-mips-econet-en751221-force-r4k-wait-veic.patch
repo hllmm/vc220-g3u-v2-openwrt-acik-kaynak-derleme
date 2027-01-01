@@ -1,0 +1,39 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] mips: idle: use r4k_wait instead of r4k_wait_irqoff on EN751221 dual-VPE VEIC
+
+On EcoNet EN751221 (MIPS 34Kc V5.8) running dual-VPE SMP in VEIC mode,
+check_wait() selects r4k_wait_irqoff when Config7.WII is set, executing
+WAIT with Status.IE=0. Disabling WAIT entirely (cpu_wait = NULL) causes
+an idle VPE to busy-spin at 100% of the shared 34Kc pipeline, starving
+the other VPE and coinciding with PCIe port0 (MT7603E) link training
+failure.
+
+Force r4k_wait (WAIT with Status.IE=1 and skipover_except_vec_vi) on
+EN751221 dual-VPE VEIC builds, avoiding both r4k_wait_irqoff and busy-
+spin idle, while leaving single-VPE builds untouched.
+
+--- a/arch/mips/kernel/idle.c
++++ b/arch/mips/kernel/idle.c
+@@ -15,6 +15,7 @@
+ #include <linux/printk.h>
+ #include <linux/sched.h>
+ #include <asm/cpu.h>
++#include <asm/cpu-features.h>
+ #include <asm/cpu-info.h>
+ #include <asm/cpu-type.h>
+ #include <asm/idle.h>
+@@ -189,6 +190,14 @@ void __init check_wait(void)
+ 	case CPU_M14KEC:
+ 	case CPU_24K:
+ 	case CPU_34K:
++		if (IS_ENABLED(CONFIG_SOC_ECONET_EN751221) &&
++		    IS_ENABLED(CONFIG_MIPS_MT_SMP) && cpu_has_veic) {
++			cpu_wait = r4k_wait;
++			pr_info("EN751221 dual-VPE VEIC: forcing r4k_wait (config7=0x%08x)\n",
++				read_c0_config7());
++			break;
++		}
++		fallthrough;
+ 	case CPU_1004K:
+ 	case CPU_1074K:
+ 	case CPU_INTERAPTIV:

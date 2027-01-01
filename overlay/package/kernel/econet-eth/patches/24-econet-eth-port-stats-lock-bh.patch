@@ -1,0 +1,20 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] econet-eth: protect port hardware stats lock against softirq
+
+en75_update_hw_stats() is invoked from ndo_get_stats64(), which can be
+called from both process context and softirq context. Acquiring
+port->stats.lock with plain spin_lock() risks self-deadlock if a
+softirq reads stats on the same CPU while process context holds the
+lock. Use spinlock_bh instead.
+
+--- a/econet_port.c
++++ b/econet_port.c
+@@ -333,7 +333,7 @@ static void en75_update_hw_stats(struct
+ 	struct clear_counters cc = {0};
+ 	u32 i = 0;
+ 
+-	guard(spinlock)(&port->stats.lock);
++	guard(spinlock_bh)(&port->stats.lock);
+ 	u64_stats_update_begin(&port->stats.syncp);
+ 
+ 	port->stats.tx_ok_pkts += en75_rreg(&c->tx.tx_pkts);

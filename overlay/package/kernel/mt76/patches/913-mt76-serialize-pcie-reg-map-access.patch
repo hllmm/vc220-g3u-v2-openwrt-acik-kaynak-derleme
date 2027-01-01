@@ -1,0 +1,264 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] wifi: mt76: serialize PCIe reg_map window accesses on SMP
+
+On dual-VPE / SMP systems, concurrent register accesses above 0x100000
+(as well as LED config updates and mt7603_rx_pse_busy() polling) race
+on the shared MT_MCU_PCIE_REMAP_2 BAR window register in both mt7615
+(MT7663) and mt7603. A concurrent overwrite of MT_MCU_PCIE_REMAP_2
+between mapping and accessing the remapped offset directs the PCIe MMIO
+read/write to the wrong hardware block.
+
+Add a dedicated spinlock (reg_map_lock) to struct mt7615_dev and struct
+mt7603_dev, keep the hot < 0x100000 MMIO path lockless, and serialize
+all >= 0x100000 and direct reg_map remap+access sequences with
+spin_lock_irqsave().
+
+diff -uNr a/mt7603/init.c b/mt7603/init.c
+--- a/mt7603/init.c	2027-01-01 20:35:27.209882338 +0300
++++ b/mt7603/init.c	2027-01-01 20:35:27.240626992 +0300
+@@ -343,12 +343,14 @@
+ {
+ 	struct mt7603_dev *dev = container_of(mphy->dev, struct mt7603_dev,
+ 					      mt76);
++	unsigned long flags;
+ 	u32 val, addr;
+ 
+ 	val = FIELD_PREP(MT_LED_STATUS_DURATION, 0xffff) |
+ 	      FIELD_PREP(MT_LED_STATUS_OFF, delay_off) |
+ 	      FIELD_PREP(MT_LED_STATUS_ON, delay_on);
+ 
++	spin_lock_irqsave(&dev->reg_map_lock, flags);
+ 	addr = mt7603_reg_map(dev, MT_LED_STATUS_0(mphy->leds.pin));
+ 	mt76_wr(dev, addr, val);
+ 	addr = mt7603_reg_map(dev, MT_LED_STATUS_1(mphy->leds.pin));
+@@ -360,6 +362,7 @@
+ 		val |= MT_LED_CTRL_POLARITY(mphy->leds.pin);
+ 	addr = mt7603_reg_map(dev, MT_LED_CTRL);
+ 	mt76_wr(dev, addr, val);
++	spin_unlock_irqrestore(&dev->reg_map_lock, flags);
+ }
+ 
+ static int mt7603_led_set_blink(struct led_classdev *led_cdev,
+@@ -389,36 +392,53 @@
+ 		mt7603_led_set_config(mphy, 0xff, 0);
+ }
+ 
+-static u32 __mt7603_reg_addr(struct mt7603_dev *dev, u32 addr)
+-{
+-	if (addr < 0x100000)
+-		return addr;
+-
+-	return mt7603_reg_map(dev, addr);
+-}
+-
+ static u32 mt7603_rr(struct mt76_dev *mdev, u32 offset)
+ {
+ 	struct mt7603_dev *dev = container_of(mdev, struct mt7603_dev, mt76);
+-	u32 addr = __mt7603_reg_addr(dev, offset);
++	unsigned long flags;
++	u32 addr, val;
++
++	if (likely(offset < 0x100000))
++		return dev->bus_ops->rr(mdev, offset);
+ 
+-	return dev->bus_ops->rr(mdev, addr);
++	spin_lock_irqsave(&dev->reg_map_lock, flags);
++	addr = mt7603_reg_map(dev, offset);
++	val = dev->bus_ops->rr(mdev, addr);
++	spin_unlock_irqrestore(&dev->reg_map_lock, flags);
++	return val;
+ }
+ 
+ static void mt7603_wr(struct mt76_dev *mdev, u32 offset, u32 val)
+ {
+ 	struct mt7603_dev *dev = container_of(mdev, struct mt7603_dev, mt76);
+-	u32 addr = __mt7603_reg_addr(dev, offset);
++	unsigned long flags;
++	u32 addr;
++
++	if (likely(offset < 0x100000)) {
++		dev->bus_ops->wr(mdev, offset, val);
++		return;
++	}
+ 
++	spin_lock_irqsave(&dev->reg_map_lock, flags);
++	addr = mt7603_reg_map(dev, offset);
+ 	dev->bus_ops->wr(mdev, addr, val);
++	spin_unlock_irqrestore(&dev->reg_map_lock, flags);
+ }
+ 
+ static u32 mt7603_rmw(struct mt76_dev *mdev, u32 offset, u32 mask, u32 val)
+ {
+ 	struct mt7603_dev *dev = container_of(mdev, struct mt7603_dev, mt76);
+-	u32 addr = __mt7603_reg_addr(dev, offset);
++	unsigned long flags;
++	u32 addr, ret;
++
++	if (likely(offset < 0x100000))
++		return dev->bus_ops->rmw(mdev, offset, mask, val);
+ 
+-	return dev->bus_ops->rmw(mdev, addr, mask, val);
++	spin_lock_irqsave(&dev->reg_map_lock, flags);
++	addr = mt7603_reg_map(dev, offset);
++	ret = dev->bus_ops->rmw(mdev, addr, mask, val);
++	spin_unlock_irqrestore(&dev->reg_map_lock, flags);
++	return ret;
+ }
+ 
+ static void
+@@ -505,6 +525,7 @@
+ 	if (!bus_ops)
+ 		return -ENOMEM;
+ 
++	spin_lock_init(&dev->reg_map_lock);
+ 	bus_ops->rr = mt7603_rr;
+ 	bus_ops->wr = mt7603_wr;
+ 	bus_ops->rmw = mt7603_rmw;
+diff -uNr a/mt7603/mac.c b/mt7603/mac.c
+--- a/mt7603/mac.c	2027-01-01 20:35:27.212662659 +0300
++++ b/mt7603/mac.c	2027-01-01 20:35:27.240734804 +0300
+@@ -1570,14 +1570,17 @@
+ 
+ static bool mt7603_rx_pse_busy(struct mt7603_dev *dev)
+ {
++	unsigned long flags;
+ 	u32 addr, val;
+ 
+ 	if (mt7603_rx_fifo_busy(dev))
+ 		goto out;
+ 
++	spin_lock_irqsave(&dev->reg_map_lock, flags);
+ 	addr = mt7603_reg_map(dev, MT_CLIENT_BASE_PHYS_ADDR + MT_CLIENT_STATUS);
+ 	mt76_wr(dev, addr, 3);
+ 	val = mt76_rr(dev, addr) >> 16;
++	spin_unlock_irqrestore(&dev->reg_map_lock, flags);
+ 
+ 	if (!(val & BIT(0)))
+ 		return false;
+diff -uNr a/mt7603/mt7603.h b/mt7603/mt7603.h
+--- a/mt7603/mt7603.h	2027-01-01 20:35:27.207280667 +0300
++++ b/mt7603/mt7603.h	2027-01-01 20:35:27.240421136 +0300
+@@ -106,6 +106,7 @@
+ 	};
+ 
+ 	const struct mt76_bus_ops *bus_ops;
++	spinlock_t reg_map_lock;
+ 
+ 	u32 rxfilter;
+ 
+diff -uNr a/mt7615/init.c b/mt7615/init.c
+--- a/mt7615/init.c	2027-01-01 20:35:27.204548176 +0300
++++ b/mt7615/init.c	2027-01-01 20:35:27.240370521 +0300
+@@ -507,6 +507,7 @@
+ 	struct mt7615_dev *dev;
+ 	struct mt76_phy *mphy;
+ 	u32 val, addr;
++	unsigned long flags;
+ 	u8 index;
+ 
+ 	mphy = container_of(led_cdev, struct mt76_phy, leds.cdev);
+@@ -531,6 +532,7 @@
+ 	      FIELD_PREP(MT_LED_STATUS_ON, delay_on);
+ 
+ 	index = dev->dbdc_support ? mphy->band_idx : mphy->leds.pin;
++	spin_lock_irqsave(&dev->reg_map_lock, flags);
+ 	addr = mt7615_reg_map(dev, MT_LED_STATUS_0(index));
+ 	mt76_wr(dev, addr, val);
+ 	addr = mt7615_reg_map(dev, MT_LED_STATUS_1(index));
+@@ -544,6 +546,7 @@
+ 
+ 	addr = mt7615_reg_map(dev, MT_LED_CTRL);
+ 	mt76_wr(dev, addr, val);
++	spin_unlock_irqrestore(&dev->reg_map_lock, flags);
+ 
+ 	mt76_connac_pm_unref(mphy, &dev->pm);
+ }
+diff -uNr a/mt7615/mmio.c b/mt7615/mmio.c
+--- a/mt7615/mmio.c	2027-01-01 20:35:27.201817097 +0300
++++ b/mt7615/mmio.c	2027-01-01 20:35:27.240239445 +0300
+@@ -131,36 +131,53 @@
+ 	wake_up(&dev->reset_wait);
+ }
+ 
+-static u32 __mt7615_reg_addr(struct mt7615_dev *dev, u32 addr)
+-{
+-	if (addr < 0x100000)
+-		return addr;
+-
+-	return mt7615_reg_map(dev, addr);
+-}
+-
+ static u32 mt7615_rr(struct mt76_dev *mdev, u32 offset)
+ {
+ 	struct mt7615_dev *dev = container_of(mdev, struct mt7615_dev, mt76);
+-	u32 addr = __mt7615_reg_addr(dev, offset);
++	unsigned long flags;
++	u32 addr, val;
+ 
+-	return dev->bus_ops->rr(mdev, addr);
++	if (likely(offset < 0x100000))
++		return dev->bus_ops->rr(mdev, offset);
++
++	spin_lock_irqsave(&dev->reg_map_lock, flags);
++	addr = mt7615_reg_map(dev, offset);
++	val = dev->bus_ops->rr(mdev, addr);
++	spin_unlock_irqrestore(&dev->reg_map_lock, flags);
++	return val;
+ }
+ 
+ static void mt7615_wr(struct mt76_dev *mdev, u32 offset, u32 val)
+ {
+ 	struct mt7615_dev *dev = container_of(mdev, struct mt7615_dev, mt76);
+-	u32 addr = __mt7615_reg_addr(dev, offset);
++	unsigned long flags;
++	u32 addr;
++
++	if (likely(offset < 0x100000)) {
++		dev->bus_ops->wr(mdev, offset, val);
++		return;
++	}
+ 
++	spin_lock_irqsave(&dev->reg_map_lock, flags);
++	addr = mt7615_reg_map(dev, offset);
+ 	dev->bus_ops->wr(mdev, addr, val);
++	spin_unlock_irqrestore(&dev->reg_map_lock, flags);
+ }
+ 
+ static u32 mt7615_rmw(struct mt76_dev *mdev, u32 offset, u32 mask, u32 val)
+ {
+ 	struct mt7615_dev *dev = container_of(mdev, struct mt7615_dev, mt76);
+-	u32 addr = __mt7615_reg_addr(dev, offset);
++	unsigned long flags;
++	u32 addr, ret;
++
++	if (likely(offset < 0x100000))
++		return dev->bus_ops->rmw(mdev, offset, mask, val);
+ 
+-	return dev->bus_ops->rmw(mdev, addr, mask, val);
++	spin_lock_irqsave(&dev->reg_map_lock, flags);
++	addr = mt7615_reg_map(dev, offset);
++	ret = dev->bus_ops->rmw(mdev, addr, mask, val);
++	spin_unlock_irqrestore(&dev->reg_map_lock, flags);
++	return ret;
+ }
+ 
+ int mt7615_mmio_probe(struct device *pdev, void __iomem *mem_base,
+@@ -200,6 +217,7 @@
+ 
+ 	dev = container_of(mdev, struct mt7615_dev, mt76);
+ 	mt76_mmio_init(&dev->mt76, mem_base);
++	spin_lock_init(&dev->reg_map_lock);
+ 	tasklet_setup(&mdev->irq_tasklet, mt7615_irq_tasklet);
+ 
+ 	dev->reg_map = map;
+diff -uNr a/mt7615/mt7615.h b/mt7615/mt7615.h
+--- a/mt7615/mt7615.h	2027-01-01 20:35:27.198962839 +0300
++++ b/mt7615/mt7615.h	2027-01-01 20:35:27.240110303 +0300
+@@ -248,6 +248,7 @@
+ 	};
+ 
+ 	const struct mt76_bus_ops *bus_ops;
++	spinlock_t reg_map_lock;
+ 	struct mt7615_phy phy;
+ 	u64 omac_mask;
+ 
