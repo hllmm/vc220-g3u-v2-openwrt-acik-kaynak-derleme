@@ -1,0 +1,28 @@
+Subject: [PATCH] net: econet: address GDM1 registers through their own fields
+
+The FE array ends at offset 0x400. Keep the original offsets and values
+without indexing that array beyond its end. Check the register layout at
+build time.
+
+--- a/econet_eth.c
++++ b/econet_eth.c
+@@ -141,6 +141,8 @@
+ 	u32		switch_regs[0x8000 / sizeof(u32)];
+ };
+ _Static_assert(sizeof(struct en751221_regs) == 0x10000, "en751221_regs size incorrect");
++static_assert(offsetof(struct en751221_regs, port0.regs.rx_len_threshold) == 0x514);
++static_assert(offsetof(struct en751221_regs, port0.regs.g1_cport_cfg) == 0x540);
+ 
+ static struct net_device *en75_get_sport_dev(struct en75_eth_pvt *eth,
+ 					     enum etx_fport sport)
+@@ -395,8 +397,8 @@
+ 	       &regs->fe[0x108 / 4]);
+ 	writel((readl(&regs->fe[0x10c / 4]) & 0xffff00ffU) | 0x00004000U,
+ 	       &regs->fe[0x10c / 4]);
+-	writel(0x07d0003cU, &regs->fe[0x514 / 4]);
+-	writel(0x74000a02U, &regs->fe[0x540 / 4]);
++	writel(0x07d0003cU, &regs->port0.regs.rx_len_threshold.word);
++	writel(0x74000a02U, &regs->port0.regs.g1_cport_cfg.word);
+ 
+ 	if (eth->has_switch_regs) {
+ 		/* Configure the MT7530 as a dumb switch when no DSA node claims it */

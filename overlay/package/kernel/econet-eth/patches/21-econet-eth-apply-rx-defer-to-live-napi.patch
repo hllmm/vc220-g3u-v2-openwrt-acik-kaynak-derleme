@@ -1,0 +1,91 @@
+Subject: [PATCH] net: econet: apply RX interrupt deferral to registered NAPIs
+
+Linux 6.18 copies the netdev defaults into each NAPI at registration.
+The dummy device is shared by RX and TX. Update only RX instances, after
+successful initialization and before NAPI deletion. The registry mutex
+serializes these lifetime transitions with the module parameter setters.
+
+--- a/econet_qdma.c
++++ b/econet_qdma.c
+@@ -147,15 +147,25 @@
+ 
+ static void en75_qdma_apply_defer_locked(void)
+ {
+-	int i;
+-
++	int i, j;
++
++	lockdep_assert_held(&en75_qdma_list_lock);
+ 	for (i = 0; i < ARRAY_SIZE(en75_qdmas); i++) {
+ 		struct en75_qdma *qdma = en75_qdmas[i];
+ 
+-		if (!qdma || !qdma->napi_dev)
++		if (!qdma)
+ 			continue;
+-		WRITE_ONCE(qdma->napi_dev->napi_defer_hard_irqs, rx_defer_irqs);
+-		WRITE_ONCE(qdma->napi_dev->gro_flush_timeout, rx_defer_ns);
++
++		/* Linux 6.18 snapshots device defaults at NAPI registration.
++		 * Match the per-NAPI READ_ONCEs in napi_complete_done().
++		 * TX completion shares the dummy netdev but must not defer.
++		 */
++		for (j = 0; j < ARRAY_SIZE(qdma->q_rx); j++) {
++			struct napi_struct *napi = &qdma->q_rx[j].napi;
++
++			WRITE_ONCE(napi->defer_hard_irqs, rx_defer_irqs);
++			WRITE_ONCE(napi->gro_flush_timeout, rx_defer_ns);
++		}
+ 	}
+ }
+ 
+@@ -1380,6 +1390,12 @@
+ 		return 0;
+ 	}
+ 
++	mutex_lock(&en75_qdma_list_lock);
++	if (qdma->id >= 0 && qdma->id < ARRAY_SIZE(en75_qdmas) &&
++	    en75_qdmas[qdma->id] == qdma)
++		en75_qdmas[qdma->id] = NULL;
++	mutex_unlock(&en75_qdma_list_lock);
++
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+ 		struct en75_q_rx *q = &qdma->q_rx[i];
+ 		en75_qdma_destroy_rxq_locked(q);
+@@ -1395,12 +1411,6 @@
+ 			netif_napi_del(&q->napi);
+ 		}
+ 	}
+-
+-	mutex_lock(&en75_qdma_list_lock);
+-	if (qdma->id >= 0 && qdma->id < ARRAY_SIZE(en75_qdmas) &&
+-	    en75_qdmas[qdma->id] == qdma)
+-		en75_qdmas[qdma->id] = NULL;
+-	mutex_unlock(&en75_qdma_list_lock);
+ 
+ 	if (qdma->napi_dev) {
+ 		free_netdev(qdma->napi_dev);
+@@ -1534,17 +1544,18 @@
+ 	qdma->napi_dev->threaded = false;
+ 	snprintf(qdma->napi_dev->name, sizeof qdma->napi_dev->name, "qdma%d_eth", id);
+ 
++	err = en75_init(eth->dev, qdma, irqs, num_irqs);
++	if (err) {
++		en75_qdma_destroy(qdma);
++		return ERR_PTR(err);
++	}
++
++	/* Publish only fully registered queues and pick up writes during init. */
+ 	mutex_lock(&en75_qdma_list_lock);
+ 	if (id >= 0 && id < ARRAY_SIZE(en75_qdmas))
+ 		en75_qdmas[id] = qdma;
+ 	en75_qdma_apply_defer_locked();
+ 	mutex_unlock(&en75_qdma_list_lock);
+-
+-	err = en75_init(eth->dev, qdma, irqs, num_irqs);
+-	if (err) {
+-		en75_qdma_destroy(qdma);
+-		return ERR_PTR(err);
+-	}
+ 
+ 	if (!debug)
+ 		return qdma;

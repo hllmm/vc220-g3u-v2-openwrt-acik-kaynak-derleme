@@ -1,0 +1,73 @@
+Subject: [PATCH] mt76: bound MT7663 TX cleanup and account RX control work
+
+Limit normal cleanup to one ring per call, refreshing both cursors
+after dropping the cleanup lock every 64 entries. Drain reset/flush
+as before. Charge inline MT7663 notifications against the RX budget.
+
+--- a/dma.c
++++ b/dma.c
+@@ -419,7 +419,9 @@
+ mt76_dma_tx_cleanup(struct mt76_dev *dev, struct mt76_queue *q, bool flush)
+ {
+ 	struct mt76_queue_entry entry;
++	bool bounded = !flush && is_mt7663(dev);
+ 	int last, tail, done = 0;
++	int remaining, batch;
+ 
+ 	if (!q || !q->ndesc)
+ 		return;
+@@ -427,6 +429,13 @@
+ 	if (!flush && !READ_ONCE(q->queued))
+ 		return;
+ 
++	/* One ring covers every completion already pending on entry.
++	 * Later MT7663 submissions have their own TX-free or MCU IRQ.
++	 * Never carry a cached cursor across competing cleaners.
++	 */
++	remaining = q->ndesc;
++again:
++	batch = 0;
+ 	spin_lock_bh(&q->cleanup_lock);
+ 	tail = q->tail;
+ 	if (flush)
+@@ -458,6 +467,11 @@
+ 				mt76_put_txwi(dev, entry.txwi);
+ 		}
+ 
++		if (bounded) {
++			remaining--;
++			if (++batch == 64 || !remaining)
++				break;
++		}
+ 		if (!flush && tail == last)
+ 			last = Q_READ(q, dma_idx);
+ 	}
+@@ -465,6 +479,12 @@
+ 		mt76_dma_tx_cleanup_commit(q, tail, done);
+ 	spin_unlock_bh(&q->cleanup_lock);
+ 
++	/* Finish the backlog even if no further notification arrives. */
++	if (bounded && remaining && batch == 64 && READ_ONCE(q->queued)) {
++		done = 0;
++		goto again;
++	}
++
+ 	if (flush) {
+ 		spin_lock_bh(&q->lock);
+ 		mt76_dma_sync_idx(dev, q);
+@@ -1068,8 +1088,14 @@
+ 		}
+ 
+ 		if (!more && dev->drv->rx_check &&
+-		    !(dev->drv->rx_check(dev, data, len)))
++		    !(dev->drv->rx_check(dev, data, len))) {
++			/* MT7663 TX-free and TXS consume NAPI work too. Returning
++			 * the budget leaves NAPI scheduled for the next poll.
++			 */
++			if (is_mt7663(dev))
++				done++;
+ 			goto free_frag;
++		}
+ 
+ 		skb = napi_build_skb(data, q->buf_size);
+ 		if (!skb)

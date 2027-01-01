@@ -31,3 +31,22 @@ sed -n '
 cc -std=gnu11 -Wall -Werror -O2 -I"$work" -o "$work/test" tests/qdma_host.c
 "$work/test"
 echo 'QDMA RX poll, BQL and descriptor accounting OK'
+
+# Use the actual setters and the registry sections of probe/teardown. A failed
+# probe must never publish its queues, and teardown must unpublish before del.
+sed -n '
+/^static void en75_qdma_apply_defer_locked(/,/^}/p
+/^static int en75_set_rx_defer_irqs(/,/^}/p
+/^static int en75_set_rx_defer_ns(/,/^}/p
+' "$dir/econet_qdma.c" > "$work/defer.h"
+sed -n '/^struct en75_qdma \*en75_qdma_new(/,/^}/p' "$dir/econet_qdma.c" |
+    sed -n '/return ERR_PTR(err);/,$p' |
+    sed -n '/mutex_lock(&en75_qdma_list_lock)/,/mutex_unlock(&en75_qdma_list_lock)/p' > "$work/publish.h"
+sed -n '/^static int en75_qdma_destroy_locked(/,/en75_qdma_destroy_rxq_locked(q);/p' "$dir/econet_qdma.c" |
+    sed -n '/mutex_lock(&en75_qdma_list_lock)/,/mutex_unlock(&en75_qdma_list_lock)/p' > "$work/unpublish.h"
+test -s "$work/publish.h" && test -s "$work/unpublish.h" || {
+    echo "QDMA registry does not bracket the lifetime of initialized queues" >&2
+    exit 1
+}
+cc -std=gnu11 -Wall -Werror -O2 -I"$work" -o "$work/defer" tests/qdma_defer_host.c
+"$work/defer"

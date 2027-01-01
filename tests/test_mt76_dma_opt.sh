@@ -52,6 +52,23 @@ sed -n '
 }
 ' "$dir/dma.c" >> "$work/mt76_opt.h"
 
+# Rebuild the pre-910 cleanup path on a disposable copy.
+mkdir "$work/before"
+cp "$dir/mt76.h" "$dir/tx.c" "$dir/dma.c" "$work/before/"
+patch -s -R --batch --fuzz=0 -d "$work/before" -p1 \
+    < overlay/package/kernel/mt76/patches/910-mt7663-bound-tx-cleanup-and-rx-work.patch
+sed -n '/^mt76_dma_tx_cleanup(/,/^}/p' "$work/before/dma.c" |
+    sed '1i static void
+        s/mt76_dma_tx_cleanup(/before_dma_tx_cleanup(/g' > "$work/before.h"
+patch -s -R --batch --fuzz=0 -d "$work/before" -p1 \
+    < overlay/package/kernel/mt76/patches/909-mt76-mips-dma-fastpath-and-tx-cleanup-batch.patch
+{
+    sed -n '/^void mt76_queue_tx_complete(/,/^}/p' "$work/before/tx.c"
+    sed -n '/^mt76_dma_tx_cleanup(/,/^}/p' "$work/before/dma.c" |
+        sed '1i static void'
+} | sed -e 's/mt76_queue_tx_complete(/orig_queue_tx_complete(/g' \
+        -e 's/mt76_dma_tx_cleanup(/orig_dma_tx_cleanup(/g' >> "$work/before.h"
+
 ${CC:-cc} -std=gnu11 -Wall -Werror -O2 -I"$work" -x c -o "$work/test" - <<'C'
 #include <assert.h>
 #include <stdbool.h>
@@ -77,7 +94,7 @@ struct mt76_queue_entry {
 struct mt76_queue {
     int ndesc, queued, head, tail;
     int lock, cleanup_lock;
-    struct mt76_queue_entry entry[64];
+    struct mt76_queue_entry entry[512];
 };
 
 struct mt76_dev;
@@ -89,13 +106,16 @@ struct mt76_driver_ops {
 struct mt76_dev {
     const struct mt76_driver_ops *drv;
     int tx_wait;
+    bool mt7663;
 };
+#define is_mt7663(dev) ((dev)->mt7663)
 
 static int q_lock_held, cleanup_lock_held;
 static int q_locks, cleanup_locks, dma_idx_reads, sync_calls, kick_calls;
 static int wake_calls, cleaned_idx_calls, npu_calls, put_txwi_calls;
 static int skb_complete_calls, skb_seen_queued, skb_seen_tail;
 static int hw_dma_idx, hw_dma_idx_next, inject_more_on_reread;
+static int more_batches, window, max_window, competitor;
 static struct mt76_queue *active_q;
 
 static void spin_lock_bh(int *l) {
@@ -107,8 +127,27 @@ static void spin_lock_bh(int *l) {
 static void spin_unlock_bh(int *l) {
     assert(*l);
     *l = 0;
-    if (active_q && l == &active_q->lock) q_lock_held = 0;
-    if (active_q && l == &active_q->cleanup_lock) cleanup_lock_held = 0;
+    if (active_q && l == &active_q->lock) {
+        q_lock_held = 0;
+        if (more_batches && !active_q->queued) {
+            assert(active_q->tail == hw_dma_idx);
+            active_q->queued = 32;
+            hw_dma_idx = (hw_dma_idx + 32) % active_q->ndesc;
+            more_batches--;
+        }
+    }
+    if (active_q && l == &active_q->cleanup_lock) {
+        cleanup_lock_held = 0;
+        assert(!q_lock_held);
+        if (window > max_window) max_window = window;
+        window = 0;
+        if (competitor) {
+            assert(active_q->queued >= competitor);
+            active_q->queued -= competitor;
+            active_q->tail = (active_q->tail + competitor) % active_q->ndesc;
+            competitor = 0;
+        }
+    }
 }
 
 static int Q_READ_dma_idx(struct mt76_queue *q) {
@@ -132,6 +171,7 @@ static void mt76_dma_tx_cleanup_idx(struct mt76_dev *dev, struct mt76_queue *q,
     *e = q->entry[idx];
     memset(&q->entry[idx], 0, sizeof(*e));
     cleaned_idx_calls++;
+    window++;
 }
 static void mt76_npu_txdesc_cleanup(struct mt76_queue *q, int idx) {
     (void)q; (void)idx;
@@ -162,12 +202,14 @@ static void fake_tx_complete_skb(struct mt76_dev *dev, struct mt76_queue_entry *
 }
 
 #include "mt76_opt.h"
+#include "before.h"
 
 static void reset_counters(void) {
     q_locks = cleanup_locks = dma_idx_reads = sync_calls = kick_calls = 0;
     wake_calls = cleaned_idx_calls = npu_calls = put_txwi_calls = 0;
     skb_complete_calls = skb_seen_queued = skb_seen_tail = 0;
     inject_more_on_reread = 0;
+    more_batches = window = max_window = competitor = 0;
 }
 
 int main(void) {
@@ -179,7 +221,7 @@ int main(void) {
         .drv_flags = 0,
         .tx_complete_skb = fake_tx_complete_skb,
     };
-    struct mt76_dev dev = { .drv = &ops_7663 };
+    struct mt76_dev dev = { .drv = &ops_7663, .mt7663 = true };
     struct mt76_queue q = { .ndesc = 64 };
     struct sk_buff skb = { .id = 7 };
     struct mt76_txwi_cache txwi = { .id = 3 };
@@ -217,6 +259,7 @@ int main(void) {
     /* 5. Mixed: 5 token frames, 1 skb frame, 4 token frames (with txwi free on mt7603) */
     reset_counters();
     dev.drv = &ops_7603;
+    dev.mt7663 = false;
     q.tail = 60; q.queued = 10; hw_dma_idx = (60 + 10) % 64; /* 6 */
     q.entry[(60 + 5) % 64].skb = &skb; /* idx 1 */
     q.entry[(60 + 5) % 64].txwi = &txwi;
@@ -227,6 +270,7 @@ int main(void) {
     /* 6. Concurrent producer adds 3 frames before dma_idx re-read */
     reset_counters();
     dev.drv = &ops_7663;
+    dev.mt7663 = true;
     q.tail = 10; q.queued = 4; hw_dma_idx = 14; hw_dma_idx_next = 17;
     inject_more_on_reread = 1;
     mt76_dma_tx_cleanup(&dev, &q, false);
@@ -245,8 +289,75 @@ int main(void) {
     assert(cleaned_idx_calls == 6 && q.tail == 4 && q.queued == 0);
     assert(sync_calls == 1 && kick_calls == 1 && dma_idx_reads == 0);
 
-    puts("MT76 MIPS DMA next_idx, idle-queue MMIO skip, batched TX cleanup and flush OK");
+    /* MT7663: 512 entries per data ring. No token is recycled during the
+     * simulated call. This compares lock windows, not execution time. */
+    for (int batches = 1; batches <= 128; batches *= 2) {
+        for (int patch = 908; patch <= 910; patch++) {
+            bool old = patch < 910;
+            reset_counters();
+            q.ndesc = 512;
+            q.tail = 496;
+            q.queued = 32;
+            hw_dma_idx = 16;
+            more_batches = batches - 1;
+            int calls = 0;
+            do {
+                int start = cleaned_idx_calls;
+                if (patch == 908)
+                    orig_dma_tx_cleanup(&dev, &q, false);
+                else if (old)
+                    before_dma_tx_cleanup(&dev, &q, false);
+                else
+                    mt76_dma_tx_cleanup(&dev, &q, false);
+                assert(cleaned_idx_calls > start);
+                assert(old || cleaned_idx_calls - start <= q.ndesc);
+                assert(++calls <= 8);
+            } while (q.queued);
+            assert(!more_batches && !q.queued && !q_lock_held && !cleanup_lock_held);
+            assert(cleaned_idx_calls == 32 * batches && npu_calls == cleaned_idx_calls);
+            assert(q.tail == (496 + 32 * batches) % 512 && wake_calls == 1);
+            assert(cleanup_locks == (old ? 1 : (batches + 1) / 2));
+            assert(q_locks == (patch == 908 ? 32 : 1) * batches);
+            assert(max_window == (old ? batches * 32 : batches == 1 ? 32 : 64));
+            assert(!skb_complete_calls && !put_txwi_calls);
+            if (batches == 32 || batches == 128)
+                printf("patch=%d descriptors=%d calls=%d max_per_lock=%d q_locks=%d\n",
+                       patch, cleaned_idx_calls, calls, max_window, q_locks);
+        }
+    }
+
+    /* Static backlog, wrap, no new IRQ. A second cleaner can advance tail. */
+    for (int n = 1; n < 512; n++) {
+        reset_counters();
+        q.tail = 490; q.queued = n; hw_dma_idx = (490 + n) % 512;
+        mt76_dma_tx_cleanup(&dev, &q, false);
+        assert(!q.queued && q.tail == hw_dma_idx && cleaned_idx_calls == n);
+        assert(max_window <= 64 && cleanup_locks == (n + 63) / 64);
+    }
+    reset_counters();
+    q.tail = 480; q.queued = 177; hw_dma_idx = 115; competitor = 17;
+    mt76_dma_tx_cleanup(&dev, &q, false);
+    assert(q.tail == 115 && q.queued == 30 && cleaned_idx_calls == 130);
+    assert(max_window == 64 && !competitor);
+    reset_counters();
+    q.queued = 150;
+    mt76_dma_tx_cleanup(&dev, &q, true);
+    assert(!q.queued && max_window == 150 && sync_calls == 1 && kick_calls == 1);
+    reset_counters();
+    dev.mt7663 = false;
+    q.tail = 0; q.queued = hw_dma_idx = 200;
+    mt76_dma_tx_cleanup(&dev, &q, false);
+    assert(!q.queued && max_window == 200 && cleanup_locks == 1);
+    puts("MT76 DMA wrap, bounded cleanup, concurrent cleaner and flush OK");
     return 0;
 }
 C
 "$work/test"
+
+# Feed complete, non-WED descriptors through the driver's RX budget logic.
+sed -n '/^bool mt7615_rx_check(/,/^}/p' "$dir/mt7615/mac.c" > "$work/rx.h"
+sed -n '/^mt76_dma_rx_process(/,/^}/p' "$dir/dma.c" |
+    sed '1i static int' >> "$work/rx.h"
+sed -n '/^int mt76_dma_rx_poll(/,/^}/p' "$dir/dma.c" >> "$work/rx.h"
+${CC:-cc} -std=gnu11 -Wall -Werror -O2 -I"$work" -o "$work/rx" tests/mt7663_rx_host.c
+"$work/rx"

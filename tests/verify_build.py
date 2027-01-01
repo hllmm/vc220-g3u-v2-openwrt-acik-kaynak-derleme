@@ -186,6 +186,12 @@ with tempfile.TemporaryDirectory() as temp:
     rc6_dual = (ow/'package/kernel/econet-eth/patches/13-econet-eth-rc6-dual-band-whnat.patch').is_file()
     rc6_reload = (ow/'package/kernel/mt76/patches/908-mt7663-keep-confirmed-control-channel-on-late-update.patch').is_file()
     rc7 = (ow/'package/kernel/econet-eth/patches/20-econet-eth-whnat-ipv6-guard.patch').is_file()
+    rc8 = (ow/'package/kernel/mt76/patches/910-mt7663-bound-tx-cleanup-and-rx-work.patch').is_file()
+    if rc8:
+        assert rc7
+        for patch in ('21-econet-eth-apply-rx-defer-to-live-napi.patch',
+                      '22-econet-eth-address-gdm-registers-by-field.patch'):
+            assert (ow/'package/kernel/econet-eth/patches'/patch).is_file(), patch
     if rc7:
         assert rc4 and rc6_dual and rc6_reload
     if rc4:
@@ -208,7 +214,8 @@ with tempfile.TemporaryDirectory() as temp:
             performance.append('etc/sysctl.d/99-vc220.conf')
         if rc7:
             performance.append('etc/vc220-release')
-            assert extract('-cat', 'etc/vc220-release').strip() == b'v0.1.0-rc.7'
+            assert extract('-cat', 'etc/vc220-release').strip() == (
+                b'v0.1.0-rc.8' if rc8 else b'v0.1.0-rc.7')
             sysctl = extract('-cat', 'etc/sysctl.d/99-vc220.conf')
             configs = sorted(p for p in files if p.startswith('etc/sysctl.d/') and p.endswith('.conf'))
             if 'etc/sysctl.conf' in files:

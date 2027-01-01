@@ -85,6 +85,10 @@ if [[ -f "$tree/package/kernel/econet-eth/patches/20-econet-eth-whnat-ipv6-guard
         python3 -B "$root/tests/test_ptm_reset.py"
     fi
 fi
+if [[ -f "$tree/package/kernel/mt76/patches/910-mt7663-bound-tx-cleanup-and-rx-work.patch" ]]; then
+    out="$root/cikti/rc8-queues/$variant"
+    name="vc220-g3u-v2-v0.1.0-rc.8-dual-vpe-$variant"
+fi
 if [[ $variant == dsl ]]; then
     cmp "$root/overlay/package/kernel/ecnt-dmt-612/ecnt_dmt_wrapper.c" \
         "$tree/package/kernel/ecnt-dmt-612/ecnt_dmt_wrapper.c"
