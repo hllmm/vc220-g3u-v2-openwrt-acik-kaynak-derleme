@@ -1,0 +1,96 @@
+From: VC220-G3u OpenWrt <dev@local>
+Subject: [PATCH] irqchip/mips-cpu: serialize dvpe/evpe between VPEs
+
+The MT IPI send, acknowledge and startup paths each stop the other VPE with
+dvpe() and restart it with evpe(vpflags). Disabling local interrupts does not
+keep the other VPE from entering such a section at the same time.
+
+DVPE returns the previous MVPControl, clears EVP and suspends the instruction
+streams other than its issuer, but not instantaneously (MD00378 rev 1.12).
+When both VPEs issue DVPE within that window, the second one reads EVP=0 and
+its evpe(0) is a no-op. Depending on which VPE keeps running, EVP can stay
+clear. The stopped VPE would then never release the locks it holds, and the
+other one could spin on them with interrupts disabled, which the lockup
+detectors cannot report.
+
+That would match the silent hardware watchdog resets seen on the VC220 with
+both VPEs online, but the link has not been confirmed on hardware yet.
+
+Take a raw spinlock around every runtime dvpe()/evpe() section and release it
+after evpe(), so that DVPE is never issued by both VPEs at once. This also
+makes the read-modify-write of CP0 Cause exclusive in all cases.
+
+--- a/drivers/irqchip/irq-mips-cpu.c
++++ b/drivers/irqchip/irq-mips-cpu.c
+@@ -28,6 +28,7 @@
+ #include <linux/irq.h>
+ #include <linux/irqchip.h>
+ #include <linux/irqdomain.h>
++#include <linux/spinlock.h>
+ 
+ #include <asm/irq_cpu.h>
+ #include <asm/mipsregs.h>
+@@ -62,29 +63,44 @@
+ 
+ /*
+  * Basically the same as above but taking care of all the MT stuff
++ *
++ * DVPE does not stop the other VPE instantly. If both VPEs issue it together,
++ * the later one reads EVP=0 and its evpe() does nothing, which may leave the
++ * other VPE stopped for good. Only one VPE may be in a dvpe()/evpe() section.
+  */
++static DEFINE_RAW_SPINLOCK(mips_mt_vpe_lock);
+ 
+ static unsigned int mips_mt_cpu_irq_startup(struct irq_data *d)
+ {
+-	unsigned int vpflags = dvpe();
+-
++	unsigned long flags;
++	unsigned int vpflags;
++
++	local_irq_save(flags);
++	raw_spin_lock(&mips_mt_vpe_lock);
++	vpflags = dvpe();
+ 	clear_c0_cause(C_SW0 << d->hwirq);
+ 	ehb();
+ 	evpe(vpflags);
++	raw_spin_unlock(&mips_mt_vpe_lock);
++	local_irq_restore(flags);
+ 	unmask_mips_irq(d);
+ 	return 0;
+ }
+ 
+ /*
+- * While we ack the interrupt interrupts are disabled and thus we don't need
+- * to deal with concurrency issues.  Same for mips_cpu_irq_end.
++ * While we ack the interrupt interrupts are disabled, so only the other VPE
++ * can compete for the lock.
+  */
+ static void mips_mt_cpu_irq_ack(struct irq_data *d)
+ {
+-	unsigned int vpflags = dvpe();
++	unsigned int vpflags;
++
++	raw_spin_lock(&mips_mt_vpe_lock);
++	vpflags = dvpe();
+ 	clear_c0_cause(C_SW0 << d->hwirq);
+ 	ehb();
+ 	evpe(vpflags);
++	raw_spin_unlock(&mips_mt_vpe_lock);
+ 	mask_mips_irq(d);
+ }
+ 
+@@ -101,11 +117,13 @@
+ 	/* We can only send IPIs to VPEs within the local core */
+ 	WARN_ON(!cpus_are_siblings(smp_processor_id(), cpu));
+ 
++	raw_spin_lock(&mips_mt_vpe_lock);
+ 	vpflags = dvpe();
+ 	settc(cpu_vpe_id(&cpu_data[cpu]));
+ 	write_vpe_c0_cause(read_vpe_c0_cause() | (C_SW0 << hwirq));
+ 	ehb();
+ 	evpe(vpflags);
++	raw_spin_unlock(&mips_mt_vpe_lock);
+ 
+ 	local_irq_restore(flags);
+ }

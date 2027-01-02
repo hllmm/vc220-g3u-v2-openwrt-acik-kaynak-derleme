@@ -124,6 +124,21 @@ if stability:
     hpt_guard = guarded_calls[0]
     assert hpt_guard in k, 'guarded HPT callback missing in the sysupgrade kernel'
     print('Stability HPT: guarded callback found in the packaged kernel')
+ipi_lock = (ow/'target/linux/econet/patches-6.18/933-irqchip-mips-cpu-serialize-dvpe.patch').is_file()
+def check_ipi_lock(vmlinux, raw):
+    """Every MT IPI callback takes the lock before DVPE, in this exact kernel."""
+    for name in ('mips_mt_cpu_irq_startup', 'mips_mt_cpu_irq_ack', 'mips_mt_send_ipi'):
+        dump = sp.check_output([objdump, '-d', '--disassemble='+name, vmlinux], text=True)
+        code = re.findall(r'^\s*[0-9a-f]+:[ \t]+([0-9a-f]{8})[ \t]+([^\n]*)', dump, re.M)
+        text = '\n'.join(insn for _, insn in code)
+        lock = re.search(r'\bjal\b.*<_raw_spin_lock>', text)
+        stop = re.search(r'\bjal\b.*<dvpe[^>]*>|\bdvpe\b', text)
+        assert lock and stop and lock.start() < stop.start(), f'{name}: DVPE without the VPE lock'
+        assert bytes.fromhex(''.join(word for word, _ in code)) in raw, f'{name} differs in the image'
+if ipi_lock:
+    assert stability, 'IPI lock build requires the stability patch set'
+    check_ipi_lock(kdir.parent/'vmlinux.debug', k)
+    print('MT IPI: DVPE lock found in all three callbacks of the packaged kernel')
 print(re.search(b'Linux version [ -~]{1,220}',k)[0].decode())
 if opts.dual_vpe:
     for function in (b'en751221_init_secondary', b'econet_cpu_dispatch0',
@@ -405,6 +420,8 @@ with tempfile.TemporaryDirectory() as temp:
         assert b'en751221_init_secondary' in ram_kernel and b'econet_cpu_dispatch1' in ram_kernel
         ram = cpio_files(ram_kernel, check_modes=rc3)
         assert 'init' in ram
+        if ipi_lock:
+            check_ipi_lock(kdir/'vmlinux', ram_kernel)
         if stability:
             assert hpt_guard in ram_kernel, 'guarded HPT callback missing in the RAM kernel'
             mt7603_module = 'lib/modules/6.18.39/mt7603e.ko'

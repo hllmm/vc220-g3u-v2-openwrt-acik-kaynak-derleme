@@ -151,6 +151,11 @@ if [[ $stability == 1 ]]; then
         name="vc220-g3u-v2-vpe-pending-916-$variant"
     fi
 fi
+if [[ -f "$tree/target/linux/econet/patches-6.18/933-irqchip-mips-cpu-serialize-dvpe.patch" ]]; then
+    sh "$root/tests/test_mt_ipi_lock.sh" "$kernel_dir"
+    out="$root/cikti/vpe-ipi-lock-933/$variant"
+    name="vc220-g3u-v2-vpe-ipi-lock-933-$variant"
+fi
 if [[ $variant == dsl ]]; then
     cmp "$root/overlay/package/kernel/ecnt-dmt-612/ecnt_dmt_wrapper.c" \
         "$tree/package/kernel/ecnt-dmt-612/ecnt_dmt_wrapper.c"

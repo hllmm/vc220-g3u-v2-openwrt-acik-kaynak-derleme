@@ -12,6 +12,18 @@ Bir VC220-G3u v2 üzerinde Slot 1'de önce `fiber`, ardından `dsl` profili dene
 
 Fiziksel VDSL senkronu, VDSL üzerinden PPPoE, uzun süreli kararlılık ve tek VPE'ye kıyasla hız kazancı henüz sınanmadı.
 
+## Sessiz yeniden başlamalar ve 933
+
+**Durum** — 933 derlendi, çevrimdışı denetimlerden geçti ve Slot 1'de canlı cihaza kuruldu. Öncesindeki tek-VPE (`maxcpus=1`) kontrol denemesi **2 saat 36 dakika** (`9.375 sn`, 3,32 GB 5 GHz TX, `IPI=0`) resetsiz çalıştı. Çift-VPE 933 imajı da ilk **~2 saat** (`6.985 sn`, 2,24 milyon `IPI call`) sıfır resetle geçti; kesin doğrulama için 4–24+ saatlik uzun süreli kullanım bekleniyor.
+
+918 imajı çift VPE ile yaklaşık 10,3 saatte 15 kez yeniden başladı. Ortalama aralık 41 dakika, en uzunu 1 saat 52 dakikaydı. Hiçbirinde panik veya kilitlenme kaydı oluşmadı. Boşta `WAIT` komutunu kapatan deneme (932) de 19 dakika sonra yeniden başladı. Bu sonuç `WAIT` komutunu tek başına neden olmaktan çıkarıyor.
+
+`irq-mips-cpu.c`, VPE'ler arası kesmeyi gönderirken ve onaylarken diğer VPE'yi `dvpe()` ile durdurup `evpe()` ile sürdürür. İki VPE'nin bu bölüme aynı anda girmesini engelleyen bir kilit yoktu. [MIPS MT belgesine](https://docs.alexrp.com/mips/mips32_mt_v1_12.pdf) göre `DVPE` diğer VPE'yi anında durdurmayabilir. Bu aralıkta ikinci `DVPE` de çalışırsa önceki durumu kapalı okur ve kendi `evpe()` çağrısı etkisiz kalır. Diğer VPE, elindeki çekirdek kilitleriyle birlikte durmuş kalabilir.
+
+[933 numaralı yama](../../overlay/target/linux/econet/patches-6.18/933-irqchip-mips-cpu-serialize-dvpe.patch) üç yolu da tek bir kilitle sıraya sokar. [Konak testi](../../tests/test_mt_ipi_lock.sh) gerçek işlevleri iki iş parçacığında çalıştırır. Eski kodda çakışma oluştu, yeni kodda oluşmadı. Test donanımı taklit eder ve cihazdaki çakışma sıklığını ölçmez. `mt76.ko` ve `econet-eth.ko` 918 ile aynı olduğundan iki imaj doğrudan karşılaştırılabilir.
+
+Aynı kullanımda en az 4 saat kesintisiz çalışma aranmalı. Ortalama 41 dakikalık aralık sürseydi bunun rastlantıyla olma olasılığı yaklaşık %0,3 olurdu. Sessiz yeniden başlama sürerse bu hipotez tek başına yeterli değildir.
+
 ## RPS
 
 RPS, gelen ağ akışlarının işlenmesini iki VPE'ye dağıtabilir. Ancak EN751221 (MIPS 34Kc VEIC) üzerinde `packet_steering=2` (`rps_cpus=3`) yoğun çift yönlü Wi-Fi trafiğinde çift VPE IPI (`dvpe`/`evpe`) yolunu zorlayarak donanım watchdog sıfırlamasına yol açtığı için ilk açılışta `99-vc220-defaults` mevcut bir tercih yoksa ve iki VPE çevrimiçiyse `packet_steering=0` ayarlar (tanımsız bırakıldığında OpenWrt RPS'yi yine açar). Tek VPE'li imajda bu adım atlanır. Ayarlarını koruyan kullanıcıların açıkça kaydettiği 0, 1 veya 2 değeri korunur. Linux üzerinde `python3 -B tests/test_rps_defaults.py` ile bu koşulları sınayabilirsiniz.
